@@ -5,11 +5,12 @@
 
 - 検証した端末: **Galaxy A30（SCV43）**、Android 10、カーネル 4.4.177、Magisk で root 化済み
 - 使うイメージ: `ghcr.io/almeki876/vyline`（arm64）
-- 関連文書: 通常の Docker 方式は [Vyline-Android-Docker-Complete-Guide-ja.md](Vyline-Android-Docker-Complete-Guide-ja.md)（tqmane 氏のガイド）を参照してください。本書は、その方式が使えない端末のための **別方式** です。
+- 関連文書: 通常の Docker 方式は [Vyline-Android-Docker-Complete-Guide-ja.md](https://github.com/almeki876/vyline/blob/main/docs/Vyline-Android-Docker-Complete-Guide-ja.md)（tqmane 氏のガイド）を参照してください。本書は、その方式が使えない端末のための **別方式** です。
 
 > **検証状況について（正直にお伝えします）**
 > 本書に書いた「端末の制限」と「動かない理由」は、すべて Galaxy A30（SCV43）の実機で確認済みです。
-> 起動手順は、その確認済みの知見に基づいて組み立てたものです。手順全体を通した稼働確認は現在進めており、確認が取れた箇所から本書を更新します。
+> 起動手順についても、2026-11-30 に実機で Vyline サーバーの起動を確認しました（ポート 3000 で待ち受け、実行ユーザー `bun` の Gid が 3003 であることを `/proc/<PID>/status` で確認）。電話自身のブラウザ（127.0.0.1）からのログインも完了しています。
+> なお、起動後に判明した通話まわりの不具合（通話用 WebSocket が開発用ポート 3001 を指していた問題）は、本体側 v1.2.6 で修正済みです。自動起動・自動更新スクリプトは本リポジトリの Magisk モジュールとして配布しています。
 
 ---
 
@@ -93,8 +94,8 @@ Docker の代わりに Podman を使っても、コンテナは起動できま�
 ## 4. 手順の全体像
 
 ```text
-Step 1  Ubuntu の中で、Vyline イメージの中身（rootfs）を tar に組み立てる
-Step 2  Android 側で tar を展開し、GID と DNS の下準備をする
+Step 1  Ubuntu の中で、Vyline イメージの中身（rootfs）を組み立てる
+Step 2  Android 側へ rootfs を配置し、GID と DNS の下準備をする
 Step 3  Android 側から toybox で 1 回だけ入って、Vyline を起動する
 Step 4  Magisk の自動起動と監視を入れる
 確認    ブラウザでログインし、動作を確認する
@@ -127,21 +128,26 @@ runroot = "/run/containers/storage"
 graphroot = "/var/lib/containers/storage"
 ```
 
-イメージを取得し、中身を tar に取り出します。
+イメージを取得し、中身を取り出します。
+
+> **tar は使いません。** 当初は `podman export` で tar を作り Android 側で展開する方式でしたが、この環境では tar の展開が `Function not implemented`（ENOSYS）で全面的に失敗しました。実際に動いたのは、Ubuntu の中で `podman mount` が返す実体ディレクトリを `cp -a` でコピーする方式です。
 
 ```bash
 podman pull --arch arm64 ghcr.io/almeki876/vyline:latest
 podman image inspect ghcr.io/almeki876/vyline:latest --format '{{.Architecture}}'
-cid=$(podman create --name vyline-extract --network none ghcr.io/almeki876/vyline:latest)
-mkdir -p /vyline-build
-podman export "$cid" -o /vyline-build/rootfs.tar
-ls -lh /vyline-build/rootfs.tar
+podman create --name vyline-extract --network none ghcr.io/almeki876/vyline:latest
+D=$(podman mount vyline-extract)
+mkdir -p /vyline-rootfs
+cp -a "$D/." /vyline-rootfs/
+ls /vyline-rootfs/usr/local/bin/vyline-entrypoint
 ```
 
 成功の目印：
 
 - `inspect` の結果が `arm64` と表示されること
-- 最後に `rootfs.tar` のサイズが表示されること
+- 最後に entrypoint のパスが表示されること
+
+組み立てた `/vyline-rootfs` は、Android 側からは `/data/local/ubuntu/vyline-rootfs` に見えます。Step 2 で所定の場所へ移します。
 
 > `podman create` はコンテナの「器と中身」を用意するだけで、プロセスは起動しません。
 > `podman run` はこの端末では使えません（Rooting Restriction のため）。使わないでください。
@@ -151,14 +157,14 @@ ls -lh /vyline-build/rootfs.tar
 ## 6. Step 2：配置と下準備（Android 側での作業）
 
 いったん Ubuntu から抜けて、Android 側の root シェルで作業します。
-Step 1 の tar は、Android 側からは `/data/local/ubuntu/vyline-build/rootfs.tar` に見えます。
+Step 1 で組み立てた rootfs は、Android 側からは `/data/local/ubuntu/vyline-rootfs` に見えます。
 
-### 6.1 展開する
+### 6.1 配置する
 
 ```bash
 su -c '
-mkdir -p /data/local/vyline/rootfs /data/local/vyline/data /data/local/vyline/storage
-/data/data/com.termux/files/usr/bin/busybox tar -xf /data/local/ubuntu/vyline-build/rootfs.tar -C /data/local/vyline/rootfs
+mkdir -p /data/local/vyline/data /data/local/vyline/storage
+mv /data/local/ubuntu/vyline-rootfs /data/local/vyline/rootfs
 ls /data/local/vyline/rootfs/usr/local/bin/vyline-entrypoint
 '
 ```
@@ -245,17 +251,22 @@ http://127.0.0.1:3000
 
 再起動するとマウントはすべて消えます。電話の起動時に自動で立て直すため、Magisk の `service.d` にスクリプトを置きます。
 
-スクリプトの役割は次の 4 つです。
+**一番簡単な入れ方**：本リポジトリ（[almeki876/vyline-galaxy](https://github.com/almeki876/vyline-galaxy)）の Releases から Magisk モジュール `vyline-galaxy-magisk-v1.0.0.zip` をダウンロードし、Magisk アプリの「モジュール」→「ストレージからインストール」で読み込んでください。起動スクリプト・監視スクリプト・更新スクリプト・Ubuntu 側の構築スクリプトが、所定の場所へ自動で配置されます。手作業で置く場合は、本リポジトリのスクリプトを下記の場所へ置いてください。
+
+スクリプトの役割は次の 5 つです。
 
 1. 起動完了（`sys.boot_completed`）と Wi-Fi の接続を待つ
 2. Step 3 と同じマウントを、無ければ作る（あっても壊さない）
 3. toybox で Vyline を起動する
 4. 監視ループ：プロセスが居なければ起こし直し、`http://127.0.0.1:3000/healthz` が続けて失敗したら再起動する
+5. **深夜 02:00 に 1 日 1 回だけ、自動更新（後述）を起動する**
 
 置き場所：
 
 ```text
 /data/adb/service.d/vyline.sh   （chmod 0755）
+/data/local/vyline/bin/vyline-start.sh   （起動本体）
+/data/local/vyline/bin/vyline-update.sh  （更新本体）
 ```
 
 ポイント：
@@ -277,13 +288,20 @@ http://127.0.0.1:3000
 
 ### 更新する
 
-1. Step 1 をもう一度行い、新しい `rootfs.tar` を作る
-2. 新しい rootfs を別の場所（例：`rootfs.new`）に展開する
-3. **Step 2.2（bun の GID 3003）と 2.3（resolv.conf）を新しい rootfs にも行う**
-4. Vyline と監視を止め、古い rootfs のマウントを外す
-5. `rootfs` と `rootfs.new` を入れ替える（データのある `data` / `storage` には触らない）
-6. 自動起動スクリプトから起動し直し、`healthz` で確認する
-7. 問題がなければ古い rootfs を消す
+更新スクリプト `vyline-update.sh` が一式を自動で行います。監視スクリプトが **毎晩 02:00** に自動で起動するほか、手動でもいつでも実行できます（新しいイメージが無ければ何もしません）。
+
+```bash
+su -c '/data/local/vyline/bin/vyline-update.sh'
+```
+
+スクリプトの流れ：
+
+1. Ubuntu 側で最新イメージを取得し、イメージ ID が前回と違う場合だけ、Step 1 と同じ `podman mount` + `cp -a` 方式で新しい rootfs を組み立てる（このとき **Step 2.2（bun の GID 3003）と 2.3（resolv.conf）も自動で適用** される）
+2. Vyline を止め、マウントを外し、旧 rootfs を `rootfs.prev` に退避してから新しい rootfs を所定の場所へ入れる（データのある `data` / `storage` には触らない）
+3. 起動し直し、60 秒以内に `healthz` が応答するか確認する
+4. 成功したら `rootfs.prev` を消す。**失敗したら自動で旧 rootfs に戻して起動し直す**（ロールバック）
+
+手作業で更新する場合も、考え方は同じです。Step 1 → Step 2 を新しい場所で行い、止めてから入れ替え、確認が取れるまで旧 rootfs を残してください。
 
 ---
 
@@ -323,6 +341,6 @@ cat /proc/cgroups
 
 ## 12. 謝辞・参考
 
-- 本書の方式は、tqmane 氏の [Android Docker 完全ガイド](Vyline-Android-Docker-Complete-Guide-ja.md) が土台になっています。real chroot の構成、マウントの作法、DNS の扱いなど、多くの知見をそのまま使わせていただきました。Docker が使えない端末向けに、入口と実行方式だけを置き換えたものが本書です。
+- 本書の方式は、tqmane 氏の [Android Docker 完全ガイド](https://github.com/almeki876/vyline/blob/main/docs/Vyline-Android-Docker-Complete-Guide-ja.md) が土台になっています。real chroot の構成、マウントの作法、DNS の扱いなど、多くの知見をそのまま使わせていただきました。Docker が使えない端末向けに、入口と実行方式だけを置き換えたものが本書です。
 - Rooting Restriction（`sec_restrict_fork` / `sec_check_execpath`）の仕様は、Samsung の公開カーネルソース（universal7904 系）で確認しました。
 - 制限事項と症状の対応は、Galaxy A30（SCV43）の実機で一つずつ切り分けて確認したものです。

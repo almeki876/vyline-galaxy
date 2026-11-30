@@ -41,7 +41,7 @@ const PENDING_COOKIE_NAME = "vyline_pending";
 const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
 const TRUST_TTL_SECONDS = 180 * 24 * 60 * 60;
 const PENDING_TTL_SECONDS = 10 * 60;
-const TURNSTILE_SITE_KEY = ""; // public site key; set when enabling Turnstile
+const TURNSTILE_SITE_KEY = "0x4AAAAAAGaOFxq9RIPgU7w3"; // public site key; set when enabling Turnstile
 
 const FAIL_WINDOW_SECONDS = 15 * 60;
 const FAILS_BEFORE_LOCK = 5;

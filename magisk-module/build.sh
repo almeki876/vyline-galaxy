@@ -6,12 +6,13 @@ set -eu
 
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 SRC="$HERE/../phone-scripts"
-OUT=${1:-"$HERE/../vyline-galaxy-magisk-v1.0.0.zip"}
+VER=$(sed -n 's/^version=v//p' "$HERE/module.prop")
+OUT=${1:-"$HERE/../vyline-galaxy-magisk-v$VER.zip"}
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
 mkdir -p "$WORK/scripts" "$WORK/META-INF/com/google/android"
-cp "$HERE/module.prop" "$HERE/customize.sh" "$HERE/uninstall.sh" "$WORK/"
+cp "$HERE/module.prop" "$HERE/customize.sh" "$HERE/uninstall.sh" "$HERE/action.sh" "$WORK/"
 cp "$SRC/vyline-start.sh" "$SRC/vyline-service.sh" \
    "$SRC/vyline-update.sh" "$SRC/ubuntu-build-rootfs.sh" "$WORK/scripts/"
 cp "$HERE/META-INF/com/google/android/update-binary" \

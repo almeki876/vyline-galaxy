@@ -122,6 +122,13 @@ chmod 755 /data/local/vyline/bin/vyline-start.sh \
 
 ### 更新を手動で実行する
 
+一番簡単なのは、Magisk アプリで本モジュール（Vyline Galaxy）の
+**「Action」ボタンを押す**ことです。その場で `vyline-update.sh` が
+実行され、最新版の確認と入れ替え（失敗時は自動ロールバック）が
+画面に表示されます（モジュール v1.1.0 以降）。
+
+Termux から実行することもできます。
+
 ```sh
 su -c /data/local/vyline/bin/vyline-update.sh
 ```

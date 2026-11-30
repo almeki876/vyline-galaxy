@@ -1,0 +1,328 @@
+# Vyline を Samsung Galaxy（純正カーネル）で動かすためのガイド ― Docker を使わない chroot 方式
+
+このガイドは、root 化した Samsung Galaxy の **純正カーネル** の上で Vyline を動かすための手順書です。
+通常の Docker 方式が使えない端末向けに、実際に端末で確認した制限と、その回避方法をまとめました。
+
+- 検証した端末: **Galaxy A30（SCV43）**、Android 10、カーネル 4.4.177、Magisk で root 化済み
+- 使うイメージ: `ghcr.io/almeki876/vyline`（arm64）
+- 関連文書: 通常の Docker 方式は [Vyline-Android-Docker-Complete-Guide-ja.md](Vyline-Android-Docker-Complete-Guide-ja.md)（tqmane 氏のガイド）を参照してください。本書は、その方式が使えない端末のための **別方式** です。
+
+> **検証状況について（正直にお伝えします）**
+> 本書に書いた「端末の制限」と「動かない理由」は、すべて Galaxy A30（SCV43）の実機で確認済みです。
+> 起動手順は、その確認済みの知見に基づいて組み立てたものです。手順全体を通した稼働確認は現在進めており、確認が取れた箇所から本書を更新します。
+
+---
+
+## 1. 最初に知っておくこと：なぜ普通の方法が使えないのか
+
+### 1.1 Docker が起動できない（カーネルに部品が足りない）
+
+Docker は、カーネルにいくつかの機能が入っていることを前提にしています。
+Galaxy A30 の純正カーネルでは、次が **入っていません**（`/proc/config.gz` と `/proc/cgroups` で実機確認済み）。
+
+| 足りないもの | 何が起きるか |
+|---|---|
+| `CONFIG_CGROUP_DEVICE`（devices cgroup） | Docker（dockerd）が起動の時点で止まる |
+| `CONFIG_OVERLAY_FS` | 標準のストレージ方式（overlay2）が使えない |
+| `CONFIG_BRIDGE` / `CONFIG_VETH` | コンテナ用のネットワーク（ブリッジ）が作れない |
+| `CONFIG_IPC_NS` | 名前空間の一部が作れず、コンテナの起動条件を満たせない |
+| `CONFIG_POSIX_MQUEUE` | コンテナの標準マウント（/dev/mqueue）が失敗する |
+
+つまりこの端末では、設定を工夫しても Docker は動きません。部品そのものが無いのです。
+
+### 1.2 Samsung の root 化対策（Rooting Restriction）
+
+Docker の代わりに Podman を使っても、コンテナは起動できませんでした。
+原因は Samsung 独自のセキュリティ機能 **Rooting Restriction**（カーネルの設定 `CONFIG_SEC_RESTRICT_ROOTING` / `CONFIG_SEC_RESTRICT_FORK`、実機で有効を確認済み）です。
+
+仕組みを門番にたとえると、こうなります。
+
+- プログラムが別のプログラムを起動しようとするたびに、カーネルが「**起動する側のあんた自身は、どこに住んでいる？**」を確認します。
+- 起動する側の住所が `/data`（利用者が書き込める場所）で始まり、root 権限で動いていると、「危険」と判断して起動を **黙って** 拒否します（`Permission denied`、ログも残りません）。
+- 同じ部屋（同じ root ディレクトリ）の中で起動する分には、住所が部屋内の短い名前で見えるため通ります。だから普通の道具は動きます。
+- しかし **chroot やコンテナは「別の部屋に移ってから起動する」方式** です。部屋を移った瞬間、起動する側の住所が `/data/...` という正式住所で見えてしまい、門番に止められます。
+
+このため、この端末では「部屋を移る」回数が **プロセスの系統ごとに 1 回だけ** に限られます。
+唯一の例外は、電話本体の道具である **toybox**（`/system/bin/toybox`）です。toybox は `/system` 住まいなので、門番の対象外です。
+
+### 1.3 このガイドの方式
+
+以上から、このガイドでは次の方式を取ります。
+
+1. Vyline のイメージの中身（rootfs）を、ファイルとして組み立てる（コンテナは起動しない）。
+2. 電話本体の **toybox で 1 回だけ** その rootfs に入る。
+3. 中では二度と部屋を移らず、Vyline の entrypoint をそのまま実行する。
+
+コンテナエンジン（Docker / Podman）は実行時には使いません。Podman は「イメージの中身を取り出す」ためだけに使います。
+
+---
+
+## 2. 端末環境による制限の一覧
+
+| 制限 | 影響 | このガイドでの対処 |
+|---|---|---|
+| Rooting Restriction（`SEC_RESTRICT_*`） | 部屋を移った後のプログラム起動がすべて拒否される | toybox で 1 回だけ入る。中で chroot / コンテナを使わない |
+| devices cgroup が無い | Docker が起動できない | Docker を使わない |
+| ブリッジ / veth が無い | コンテナ専用ネットワークが作れない | 電話のネットワークをそのまま使う（3000 番が電話に直接出る） |
+| IPC 名前空間 / POSIX mqueue が無い | コンテナの標準構成が満たせない | コンテナを使わないので無関係になる |
+| Android のソケット制限（paranoid networking） | root 以外のプロセスは、グループ ID 3003（AID_INET）を持たないとソケットを作れない | Vyline を動かすユーザー `bun` の主グループを 3003 にする（手順 Step 2） |
+| DNS の UDP が通らない環境がある（検証した WLAN では遮断） | 名前解決ができず、ダウンロードや接続が失敗する | `resolv.conf` に `options use-vc` を書いて DNS を TCP で行う |
+| cgroup は v1 のみ・overlay 不可 | 組み立て時に Podman の標準設定が合わない | ストレージ方式を `vfs` にする（組み立て専用の設定） |
+
+### この方式で「できない」こと
+
+- コンテナによる隔離（名前空間やリソース制限）はありません。Vyline 専用の電話で使う前提です。
+- 自動再起動はコンテナエンジンではなく、監視スクリプトが担当します（Step 4）。
+- イメージの更新は `docker pull` 一発ではなく、rootfs を作り直して入れ替える手順になります（「更新のしかた」参照）。
+- Vyline の **機能そのものは変わりません**。動くプログラムは公開イメージと同一で、メッセージ・通話・E2EE・MCP・サブデバイス連携はすべてそのままです。
+
+---
+
+## 3. 必要なもの
+
+- root 化済みの Galaxy（検証機は SCV43 + Magisk）
+- 端末アプリ（Termux または Terminal_EX）と、Ubuntu の rootfs に入れる環境
+  - Ubuntu 側の用意と chroot への入り方の基本は、tqmane 氏のガイド §7〜§9 が詳しいです。本書の方式でも、Ubuntu は「組み立て作業場」として使います。
+- 作業用の空き容量（イメージと rootfs で数 GB 程度）
+- Wi-Fi 接続
+
+このガイドでは、Ubuntu の rootfs が `/data/local/ubuntu` にあり、toybox で入室できる状態から始めます。
+
+---
+
+## 4. 手順の全体像
+
+```text
+Step 1  Ubuntu の中で、Vyline イメージの中身（rootfs）を tar に組み立てる
+Step 2  Android 側で tar を展開し、GID と DNS の下準備をする
+Step 3  Android 側から toybox で 1 回だけ入って、Vyline を起動する
+Step 4  Magisk の自動起動と監視を入れる
+確認    ブラウザでログインし、動作を確認する
+```
+
+ポイントは、**Step 3 の入室は必ず Android 側から行う** ことです。
+Ubuntu の中からさらに入り直す（2 回目の部屋移動）と、Rooting Restriction に止められます。
+
+---
+
+## 5. Step 1：rootfs を組み立てる（Ubuntu の中での作業）
+
+Ubuntu に入った状態（プロンプトが `root@localhost:/#`）で実行します。
+ここではコンテナを **起動しません**。ダウンロードと取り出しだけを行います。
+
+まず、Podman がこの端末で動くための前提を整えます（セッションごとに必要なマウントです）。
+
+```bash
+mount -t tmpfs tmpfs /sys/fs/cgroup
+mkdir -p /dev/shm /dev/mqueue
+mount -t tmpfs tmpfs /dev/shm
+```
+
+ストレージ方式は `vfs` にしておきます（`/etc/containers/storage.conf`）。
+
+```ini
+[storage]
+driver = "vfs"
+runroot = "/run/containers/storage"
+graphroot = "/var/lib/containers/storage"
+```
+
+イメージを取得し、中身を tar に取り出します。
+
+```bash
+podman pull --arch arm64 ghcr.io/almeki876/vyline:latest
+podman image inspect ghcr.io/almeki876/vyline:latest --format '{{.Architecture}}'
+cid=$(podman create --name vyline-extract --network none ghcr.io/almeki876/vyline:latest)
+mkdir -p /vyline-build
+podman export "$cid" -o /vyline-build/rootfs.tar
+ls -lh /vyline-build/rootfs.tar
+```
+
+成功の目印：
+
+- `inspect` の結果が `arm64` と表示されること
+- 最後に `rootfs.tar` のサイズが表示されること
+
+> `podman create` はコンテナの「器と中身」を用意するだけで、プロセスは起動しません。
+> `podman run` はこの端末では使えません（Rooting Restriction のため）。使わないでください。
+
+---
+
+## 6. Step 2：配置と下準備（Android 側での作業）
+
+いったん Ubuntu から抜けて、Android 側の root シェルで作業します。
+Step 1 の tar は、Android 側からは `/data/local/ubuntu/vyline-build/rootfs.tar` に見えます。
+
+### 6.1 展開する
+
+```bash
+su -c '
+mkdir -p /data/local/vyline/rootfs /data/local/vyline/data /data/local/vyline/storage
+/data/data/com.termux/files/usr/bin/busybox tar -xf /data/local/ubuntu/vyline-build/rootfs.tar -C /data/local/vyline/rootfs
+ls /data/local/vyline/rootfs/usr/local/bin/vyline-entrypoint
+'
+```
+
+成功の目印：最後の `ls` で entrypoint のパスが表示されること。
+
+置き場所の考え方：
+
+- `/data/local/vyline/rootfs` … Vyline のプログラム一式（更新のときに入れ替える）
+- `/data/local/vyline/data`、`/data/local/vyline/storage` … **大切なデータ。絶対に消さないこと**
+  - ログイン情報や保存データはここに入ります。rootfs を入れ替えてもデータは残ります。
+
+### 6.2 ユーザー `bun` のグループを 3003 にする
+
+Android のソケット制限のため、Vyline を実際に動かすユーザー `bun` の **主グループ** を 3003（AID_INET）に変えます。
+これを忘れると、Vyline がソケットを作れず起動に失敗します。
+
+```bash
+su -c '
+sed -i -E "s/^bun:x:1000:[0-9]+:/bun:x:1000:3003:/" /data/local/vyline/rootfs/etc/passwd
+grep "^bun:" /data/local/vyline/rootfs/etc/passwd
+'
+```
+
+成功の目印：`bun:x:1000:3003:...` と表示されること。
+
+> イメージを更新して rootfs を作り直すたびに、この書き換えは必要です（「更新のしかた」参照）。
+
+### 6.3 DNS を書く
+
+```bash
+su -c 'printf "nameserver 1.1.1.1\noptions use-vc\n" > /data/local/vyline/rootfs/etc/resolv.conf'
+```
+
+`options use-vc` は「DNS を TCP で行う」という指定です。UDP の 53 番が通らない Wi-Fi 環境で必要になります（検証した環境では必須でした）。
+
+---
+
+## 7. Step 3：起動する（Android 側から 1 回だけ入る）
+
+Android 側の root シェルで実行します。マウントの準備をしてから、toybox で入ります。
+**この入室が、この系統で唯一の「部屋移動」です。**
+
+```bash
+su -c '
+R=/data/local/vyline/rootfs
+mount -t proc proc $R/proc
+mount -o bind /sys $R/sys
+mount -o bind /dev $R/dev
+mount -t tmpfs -o mode=1777 tmpfs $R/dev/shm
+mount -o bind /data/local/vyline/data $R/app/data
+mount -o bind /data/local/vyline/storage $R/app/storage
+/system/bin/toybox chroot $R /usr/bin/env -i \
+  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  HOME=/home/bun NODE_ENV=production VYLINE_HOST=0.0.0.0 PORT=3000 \
+  VYLINE_DATA_DIR=/app/data VYLINE_STORAGE_DIR=/app/storage \
+  VYLINE_CDN_CACHE_DIR=/app/storage/cache/cdn-cache VYLINE_ICON_CACHE_DIR=/app/storage/cache/icons \
+  VYLINE_MEDIA_STORAGE_DIR=/app/storage/saved-media VYLINE_LAN_ACCESS=true \
+  /bin/sh -c "cd /app && exec /usr/local/bin/vyline-entrypoint bun Vyline/backend/src/index.ts"
+'
+```
+
+説明：
+
+- 環境変数は、イメージに焼き込まれているものを明示的に渡し直しています（素の chroot では引き継がれないため）。
+- entrypoint は root で起動し、データの所有権を整えてから `bun` ユーザーで本体を実行します。この一連の起動は **部屋を移らない** ので、Rooting Restriction には止められません。
+- バックグラウンドで動かし続ける方法と自動起動は、次の Step 4 でまとめます。まずは動作確認のため、手元の端末で起動状態を確認してください。
+
+### 動作確認
+
+起動したら、電話自身のブラウザで開きます。
+
+```text
+http://127.0.0.1:3000
+```
+
+- 最初の LINE ログインは、**必ず電話自身のブラウザ（127.0.0.1）から** 行ってください。所有者向けの画面は loopback（電話自身）からしか使えない設計です。
+- 健康チェック用の応答は `http://127.0.0.1:3000/healthz` で、`{"ok":true,"status":"ready"}` が返れば正常です。
+- 他の端末から使う場合は、設定の「サブデバイス」から QR コードでペアリングします（QR の有効期限は 2 分です）。`VYLINE_LAN_ACCESS=true` のとき、電話自身以外からのアクセスはペアリング済みのセッションだけに限られます。
+
+---
+
+## 8. Step 4：自動起動と監視（Magisk）
+
+再起動するとマウントはすべて消えます。電話の起動時に自動で立て直すため、Magisk の `service.d` にスクリプトを置きます。
+
+スクリプトの役割は次の 4 つです。
+
+1. 起動完了（`sys.boot_completed`）と Wi-Fi の接続を待つ
+2. Step 3 と同じマウントを、無ければ作る（あっても壊さない）
+3. toybox で Vyline を起動する
+4. 監視ループ：プロセスが居なければ起こし直し、`http://127.0.0.1:3000/healthz` が続けて失敗したら再起動する
+
+置き場所：
+
+```text
+/data/adb/service.d/vyline.sh   （chmod 0755）
+```
+
+ポイント：
+
+- `service.d` のスクリプトは Android 側の系統（root が `/`）で動きます。ここから toybox で入る分には、Rooting Restriction の「1 回だけ」の条件を毎回満たせます。
+- ログはファイル（例：`/data/local/vyline/vyline.log`）に残すようにすると、起動に失敗したときの切り分けが楽になります。
+- 健康チェックに使う道具（`curl` や `wget` など）は、端末で実際に使えるものを導入時に 1 つ選んで固定してください。
+
+---
+
+## 9. 止め方・更新のしかた
+
+### 止める
+
+1. 監視スクリプト（watchdog）を止める
+2. Vyline のプロセスを止める（`Vyline/backend/src/index.ts` を実行しているプロセス）
+
+監視を先に止めないと、止めたそばから起こし直されます。
+
+### 更新する
+
+1. Step 1 をもう一度行い、新しい `rootfs.tar` を作る
+2. 新しい rootfs を別の場所（例：`rootfs.new`）に展開する
+3. **Step 2.2（bun の GID 3003）と 2.3（resolv.conf）を新しい rootfs にも行う**
+4. Vyline と監視を止め、古い rootfs のマウントを外す
+5. `rootfs` と `rootfs.new` を入れ替える（データのある `data` / `storage` には触らない）
+6. 自動起動スクリプトから起動し直し、`healthz` で確認する
+7. 問題がなければ古い rootfs を消す
+
+---
+
+## 10. トラブルシューティング
+
+| 症状 | 原因と対処 |
+|---|---|
+| プログラムの起動が `Permission denied`（EACCES）になる | Rooting Restriction です。部屋を移った後に起動しようとしています。入口が toybox か、Ubuntu の中から入り直していないかを確認してください |
+| Docker（dockerd）が起動しない | この端末では正常な限界です（devices cgroup が無い）。Docker 方式は使えません |
+| `podman run` が失敗する | 同じく想定内です。Podman は組み立て（pull / create / export）専用です |
+| apt がサーバーにつながらない | Android のソケット制限です。apt のユーザー `_apt` の主 GID を 3003 にしてください（`/etc/passwd` の `_apt` の行）。グループ所属ではなく **主 GID** が必要です |
+| 名前解決（DNS）ができない | `resolv.conf` に `options use-vc` があるか確認してください。パッケージの導入で `resolv.conf` が置き換わることがあるので、その場合は書き直します |
+| Vyline がソケットのエラーで起動しない | `bun` の主 GID が 3003 になっているか（Step 2.2）を確認してください。起動後に `/proc/<bun の PID>/status` の `Gid:` が `3003` なら正解です |
+| ログイン画面が他の端末から使えない | 仕様です。最初のログインは電話自身のブラウザ（127.0.0.1）から行い、他の端末はサブデバイスのペアリングで使います |
+| 再起動したら Vyline が居ない | マウントとプロセスは再起動で消えます。Step 4 の自動起動が入っているか、ログを確認してください |
+
+---
+
+## 11. 補足：制限の確認方法（興味のある人向け）
+
+自分の端末がこのガイドの対象かどうかは、次で確認できます。
+
+```bash
+# カーネルの設定を見る
+zcat /proc/config.gz | grep -E 'SEC_RESTRICT|OVERLAY_FS|BRIDGE|VETH|CGROUP_DEVICE|IPC_NS|POSIX_MQUEUE'
+
+# Rooting Restriction の関数がカーネルに入っているか
+grep -w sec_check_execpath /proc/kallsyms
+
+# cgroup のコントローラー一覧（devices があるか）
+cat /proc/cgroups
+```
+
+`CONFIG_SEC_RESTRICT_ROOTING=y` で `sec_check_execpath` が見つかれば、この端末ではコンテナ方式は使えず、本書の方式が必要です。
+
+---
+
+## 12. 謝辞・参考
+
+- 本書の方式は、tqmane 氏の [Android Docker 完全ガイド](Vyline-Android-Docker-Complete-Guide-ja.md) が土台になっています。real chroot の構成、マウントの作法、DNS の扱いなど、多くの知見をそのまま使わせていただきました。Docker が使えない端末向けに、入口と実行方式だけを置き換えたものが本書です。
+- Rooting Restriction（`sec_restrict_fork` / `sec_check_execpath`）の仕様は、Samsung の公開カーネルソース（universal7904 系）で確認しました。
+- 制限事項と症状の対応は、Galaxy A30（SCV43）の実機で一つずつ切り分けて確認したものです。

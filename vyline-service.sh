@@ -145,6 +145,19 @@ while true; do
     fi
   fi
 
+  # --- トンネル監視 (設定ファイルがある場合のみ) ---
+  if [ -f "$BASE/tunnel.conf" ] && [ -x "$BIN/vyline-tunnel.sh" ]; then
+    TP=""
+    if [ -f "$BASE/tunnel.pid" ]; then
+      TP=$(cat "$BASE/tunnel.pid" 2>/dev/null)
+      case "$TP" in ''|*[!0-9]*) TP="" ;; esac
+    fi
+    if [ -z "$TP" ] || ! kill -0 "$TP" 2>/dev/null; then
+      log "starting vyline-tunnel.sh"
+      "$BIN/vyline-tunnel.sh" >/dev/null 2>&1 &
+    fi
+  fi
+
   # --- プロセス監視 ---
   if ! server_alive; then
     if [ $RESTARTS -gt 0 ]; then

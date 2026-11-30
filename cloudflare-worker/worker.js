@@ -1,0 +1,465 @@
+// Vyline relay Worker with a built-in password gate + TOTP 2FA (hardened).
+//
+// Front door: fixed workers.dev URL -> current Quick Tunnel origin.
+// The origin (https://<random>.trycloudflare.com) is stored in KV key
+// "origin" and updated by the phone-side script whenever the tunnel
+// restarts.
+//
+// Login flow:
+//  1. Password (Worker secret GATE_PASSWORD; never stored in KV/code).
+//  2. If the device is not recognised (no valid trusted-device cookie)
+//     and TOTP is configured (Worker secret TOTP_SECRET), a 6-digit
+//     authenticator code is required. Success sets a trusted-device
+//     cookie (KV "trust:<token>", 180 days) so the same device skips
+//     step 2 next time. A session cookie (KV "sess:<token>", 30 days)
+//     is issued at the end of a full login; valid sessions bypass
+//     every gate control, so the owner is never locked out by an
+//     attack in progress.
+//
+// Brute-force defences (OWASP-style, layered; shared by both steps):
+//  - Progressive refractory delay per IP: after each failure, attempts
+//    from that IP are refused (not even evaluated) for 2s, 4s, 8s, ...
+//    doubling up to 5 minutes (KV "delay:<ip>").
+//  - Escalating lockout per IP: 5 failures within 15 minutes lock the
+//    IP out; repeat lockouts escalate 15min -> 1h -> 6h -> 24h
+//    (KV "lock:<ip>", level kept 7 days).
+//  - Turnstile: after 3 failures from an IP (or 30 failures globally
+//    within an hour), the password form requires a Turnstile token,
+//    verified server-side via siteverify BEFORE the password is
+//    evaluated and before any counter is touched. Needs the Worker
+//    secret TURNSTILE_SECRET and the public TURNSTILE_SITE_KEY below.
+//  - Global failure counter (KV "fail:global", 1h window): the gate
+//    has a single "account", so per-account limiting == global.
+//  - Tarpit: failed responses are delayed by a random 1-3 seconds and
+//    are uniform to avoid leaking information.
+//  - Logging: every gate event (password/TOTP success and failure,
+//    challenges issued, refractory hits, lockouts) is written to KV
+//    as "log:<ISO timestamp>:<rand>" with time, event, IP, country, UA.
+const COOKIE_NAME = "vyline_gate";
+const TRUST_COOKIE_NAME = "vyline_trust";
+const PENDING_COOKIE_NAME = "vyline_pending";
+const SESSION_TTL_SECONDS = 30 * 24 * 60 * 60;
+const TRUST_TTL_SECONDS = 180 * 24 * 60 * 60;
+const PENDING_TTL_SECONDS = 10 * 60;
+const TURNSTILE_SITE_KEY = ""; // public site key; set when enabling Turnstile
+
+const FAIL_WINDOW_SECONDS = 15 * 60;
+const FAILS_BEFORE_LOCK = 5;
+const FAILS_BEFORE_TURNSTILE = 3;
+const LOCK_DURATIONS_SECONDS = [15 * 60, 60 * 60, 6 * 60 * 60, 24 * 60 * 60];
+const LOCK_LEVEL_TTL_SECONDS = 7 * 24 * 60 * 60;
+const DELAY_BASE_MS = 2000;
+const DELAY_MAX_MS = 5 * 60 * 1000;
+const GLOBAL_WINDOW_SECONDS = 60 * 60;
+const GLOBAL_FAILS_TURNSTILE = 30;
+
+function randomHex(bytes) {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return [...buf].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
+  return diff === 0;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function clientIp(request) {
+  return request.headers.get("CF-Connecting-IP") || "unknown";
+}
+
+function cookieValue(request, name) {
+  const cookie = request.headers.get("Cookie") || "";
+  const match = cookie.match(new RegExp(`(?:^|;\\s*)${name}=([0-9a-f]{64})`));
+  return match ? match[1] : null;
+}
+
+async function writeLog(env, request, event, detail) {
+  const key = `log:${new Date().toISOString()}:${randomHex(2)}`;
+  const value = JSON.stringify({
+    event,
+    detail: detail || "",
+    ip: clientIp(request),
+    country: request.cf?.country || "unknown",
+    ua: request.headers.get("User-Agent") || "",
+  });
+  await env.ORIGIN_KV.put(key, value);
+}
+
+function pageShell(title, inner) {
+  return `<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vyline</title>
+<style>
+  body { font-family: sans-serif; background: #111; color: #eee;
+         display: flex; align-items: center; justify-content: center;
+         min-height: 100vh; margin: 0; }
+  form { background: #1d1d1f; padding: 2rem; border-radius: 12px;
+         width: min(90vw, 320px); }
+  h1 { font-size: 1.1rem; margin: 0 0 1rem; font-weight: 600; }
+  p { font-size: 0.9rem; color: #bbb; margin: 0 0 1rem; }
+  input { width: 100%; box-sizing: border-box; padding: 0.6rem;
+          border-radius: 8px; border: 1px solid #444; background: #000;
+          color: #fff; margin-bottom: 1rem; }
+  button { width: 100%; padding: 0.6rem; border: 0; border-radius: 8px;
+           background: #2f7cf6; color: #fff; font-size: 1rem; }
+  .err { color: #ff6b6b; margin-bottom: 1rem; font-size: 0.9rem; }
+</style>
+</head>
+<body>
+<form method="POST" action="${title === "gate" ? "/__gate" : "/__totp"}">
+  <h1>Vyline</h1>
+  ${inner}
+</form>
+</body>
+</html>`;
+}
+
+function gatePage({ error, needTurnstile }) {
+  const turnstile = needTurnstile && TURNSTILE_SITE_KEY
+    ? `<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>
+  <div class="cf-turnstile" data-sitekey="${TURNSTILE_SITE_KEY}" style="margin-bottom:1rem"></div>`
+    : "";
+  const html = pageShell("gate", `
+  ${error ? '<div class="err">合言葉が違います</div>' : ""}
+  ${turnstile}
+  <input type="password" name="password" placeholder="合言葉" autofocus autocomplete="current-password">
+  <button type="submit">入る</button>`);
+  return new Response(html, {
+    status: error ? 401 : 200,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
+
+function totpPage({ error }) {
+  const html = pageShell("totp", `
+  <p>初めての端末です。認証アプリの6桁コードを入力してください。</p>
+  ${error ? '<div class="err">コードが違います</div>' : ""}
+  <input type="text" name="code" placeholder="123456" inputmode="numeric" autocomplete="one-time-code" autofocus>
+  <button type="submit">確認</button>`);
+  return new Response(html, {
+    status: error ? 401 : 200,
+    headers: { "content-type": "text/html; charset=utf-8" },
+  });
+}
+
+function plain(status, text) {
+  return new Response(text, {
+    status,
+    headers: { "content-type": "text/plain; charset=utf-8" },
+  });
+}
+
+async function getJson(env, key) {
+  const raw = await env.ORIGIN_KV.get(key);
+  if (!raw) return null;
+  try { return JSON.parse(raw); } catch { return null; }
+}
+
+// Returns a 429 Response if this IP is currently locked out or inside
+// its refractory delay; otherwise null.
+async function throttleBlock(env, request) {
+  const ip = clientIp(request);
+  const now = Date.now();
+  const lock = await getJson(env, `lock:${ip}`);
+  if (lock && lock.until > now) {
+    await writeLog(env, request, "gate_locked_out");
+    return plain(429, "Too many attempts. Try again later.");
+  }
+  const delayUntil = parseInt((await env.ORIGIN_KV.get(`delay:${ip}`)) || "0", 10);
+  if (delayUntil > now) {
+    await writeLog(env, request, "gate_refractory_hit");
+    return plain(429, "Too many attempts. Try again later.");
+  }
+  return null;
+}
+
+// Registers one failed attempt for this IP: counters, progressive
+// delay, escalating lockout, logging. Returns the new failure count.
+async function registerFailure(env, request, kind) {
+  const ip = clientIp(request);
+  const now = Date.now();
+  const failCount = parseInt((await env.ORIGIN_KV.get(`fail:${ip}`)) || "0", 10);
+  const globalFails = parseInt((await env.ORIGIN_KV.get("fail:global")) || "0", 10);
+  const newCount = failCount + 1;
+  await env.ORIGIN_KV.put(`fail:${ip}`, String(newCount), {
+    expirationTtl: FAIL_WINDOW_SECONDS,
+  });
+  await env.ORIGIN_KV.put("fail:global", String(globalFails + 1), {
+    expirationTtl: GLOBAL_WINDOW_SECONDS,
+  });
+
+  const delayMs = Math.min(DELAY_BASE_MS * 2 ** (newCount - 1), DELAY_MAX_MS);
+  await env.ORIGIN_KV.put(`delay:${ip}`, String(now + delayMs), {
+    expirationTtl: Math.ceil(delayMs / 1000) + 60,
+  });
+
+  if (newCount >= FAILS_BEFORE_LOCK) {
+    const lock = await getJson(env, `lock:${ip}`);
+    const level = Math.min(lock?.level || 0, LOCK_DURATIONS_SECONDS.length - 1);
+    const duration = LOCK_DURATIONS_SECONDS[level];
+    await env.ORIGIN_KV.put(
+      `lock:${ip}`,
+      JSON.stringify({ until: now + duration * 1000, level: level + 1 }),
+      { expirationTtl: LOCK_LEVEL_TTL_SECONDS },
+    );
+    await env.ORIGIN_KV.delete(`fail:${ip}`);
+    await writeLog(env, request, "gate_lockout_started", `level=${level + 1}`);
+  }
+
+  await writeLog(env, request, `${kind}_failure`, `count=${newCount}`);
+  return newCount;
+}
+
+async function clearFailures(env, request) {
+  const ip = clientIp(request);
+  await env.ORIGIN_KV.delete(`fail:${ip}`);
+  await env.ORIGIN_KV.delete(`delay:${ip}`);
+}
+
+async function verifyTurnstile(env, request, token) {
+  if (!env.TURNSTILE_SECRET) return true; // layer disabled
+  if (!token) return false;
+  const res = await fetch(
+    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+    {
+      method: "POST",
+      body: new URLSearchParams({
+        secret: env.TURNSTILE_SECRET,
+        response: token,
+        remoteip: clientIp(request),
+      }),
+    },
+  );
+  const outcome = await res.json();
+  return outcome.success === true;
+}
+
+function base32Decode(text) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const clean = text.toUpperCase().replace(/[^A-Z2-7]/g, "");
+  let bits = 0;
+  let value = 0;
+  const out = [];
+  for (const ch of clean) {
+    value = (value << 5) | alphabet.indexOf(ch);
+    bits += 5;
+    if (bits >= 8) {
+      out.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  return new Uint8Array(out);
+}
+
+async function totpCode(secretBytes, counter) {
+  const msg = new ArrayBuffer(8);
+  const view = new DataView(msg);
+  view.setUint32(4, counter, false);
+  const key = await crypto.subtle.importKey(
+    "raw", secretBytes, { name: "HMAC", hash: "SHA-1" }, false, ["sign"],
+  );
+  const sig = new Uint8Array(await crypto.subtle.sign("HMAC", key, msg));
+  const offset = sig[sig.length - 1] & 0x0f;
+  const binary =
+    ((sig[offset] & 0x7f) << 24) |
+    ((sig[offset + 1] & 0xff) << 16) |
+    ((sig[offset + 2] & 0xff) << 8) |
+    (sig[offset + 3] & 0xff);
+  return String(binary % 1000000).padStart(6, "0");
+}
+
+async function verifyTotp(env, code) {
+  if (!env.TOTP_SECRET) return true; // 2FA disabled
+  const provided = String(code || "").replace(/\s/g, "");
+  if (!/^\d{6}$/.test(provided)) return false;
+  const secretBytes = base32Decode(env.TOTP_SECRET);
+  const counter = Math.floor(Date.now() / 30000);
+  for (const delta of [-1, 0, 1]) {
+    const expected = await totpCode(secretBytes, counter + delta);
+    if (timingSafeEqual(provided, expected)) return true;
+  }
+  return false;
+}
+
+async function issueSession(env, request, extraCookies) {
+  const token = randomHex(32);
+  await env.ORIGIN_KV.put(
+    `sess:${token}`,
+    JSON.stringify({
+      created: new Date().toISOString(),
+      ip: clientIp(request),
+      ua: request.headers.get("User-Agent") || "",
+    }),
+    { expirationTtl: SESSION_TTL_SECONDS },
+  );
+  const headers = new Headers({ Location: "/" });
+  headers.append(
+    "Set-Cookie",
+    `${COOKIE_NAME}=${token}; HttpOnly; Secure; SameSite=Lax; ` +
+    `Max-Age=${SESSION_TTL_SECONDS}; Path=/`,
+  );
+  for (const c of extraCookies || []) headers.append("Set-Cookie", c);
+  return new Response(null, { status: 303, headers });
+}
+
+async function hasKvToken(request, env, cookieName, prefix) {
+  const token = cookieValue(request, cookieName);
+  if (!token) return false;
+  return (await env.ORIGIN_KV.get(`${prefix}${token}`)) !== null;
+}
+
+async function handleGate(request, env) {
+  const blocked = await throttleBlock(env, request);
+  if (blocked) return blocked;
+
+  const ip = clientIp(request);
+  const failCount = parseInt((await env.ORIGIN_KV.get(`fail:${ip}`)) || "0", 10);
+  const globalFails = parseInt((await env.ORIGIN_KV.get("fail:global")) || "0", 10);
+  const needTurnstile = !!env.TURNSTILE_SECRET &&
+    (failCount >= FAILS_BEFORE_TURNSTILE || globalFails >= GLOBAL_FAILS_TURNSTILE);
+
+  const form = await request.formData();
+
+  // Verify Turnstile BEFORE evaluating the password or touching any
+  // failure counter.
+  if (needTurnstile) {
+    const token = form.get("cf-turnstile-response") || "";
+    if (!(await verifyTurnstile(env, request, token))) {
+      await writeLog(env, request, "gate_turnstile_failure");
+      await sleep(1000 + Math.random() * 2000);
+      return gatePage({ error: true, needTurnstile: true });
+    }
+  }
+
+  const password = form.get("password") || "";
+  if (!env.GATE_PASSWORD || !timingSafeEqual(password, env.GATE_PASSWORD)) {
+    const newCount = await registerFailure(env, request, "gate");
+    await sleep(1000 + Math.random() * 2000);
+    return gatePage({
+      error: true,
+      needTurnstile: needTurnstile || newCount >= FAILS_BEFORE_TURNSTILE,
+    });
+  }
+
+  await writeLog(env, request, "gate_password_ok");
+
+  // Trusted device or 2FA not configured -> straight to a session.
+  if (!env.TOTP_SECRET || (await hasKvToken(request, env, TRUST_COOKIE_NAME, "trust:"))) {
+    await clearFailures(env, request);
+    await writeLog(env, request, "gate_success");
+    return issueSession(env, request);
+  }
+
+  // New device -> TOTP challenge (pending login, 10 minutes).
+  const pending = randomHex(32);
+  await env.ORIGIN_KV.put(
+    `pending:${pending}`,
+    JSON.stringify({
+      created: new Date().toISOString(),
+      ip,
+      ua: request.headers.get("User-Agent") || "",
+    }),
+    { expirationTtl: PENDING_TTL_SECONDS },
+  );
+  await writeLog(env, request, "totp_challenge_issued");
+  const headers = new Headers({ Location: "/__totp" });
+  headers.append(
+    "Set-Cookie",
+    `${PENDING_COOKIE_NAME}=${pending}; HttpOnly; Secure; SameSite=Lax; ` +
+    `Max-Age=${PENDING_TTL_SECONDS}; Path=/`,
+  );
+  return new Response(null, { status: 303, headers });
+}
+
+async function handleTotp(request, env) {
+  if (!(await hasKvToken(request, env, PENDING_COOKIE_NAME, "pending:"))) {
+    return gatePage({ error: false, needTurnstile: false });
+  }
+  const blocked = await throttleBlock(env, request);
+  if (blocked) return blocked;
+
+  const form = await request.formData();
+  const code = form.get("code") || "";
+  if (!(await verifyTotp(env, code))) {
+    await registerFailure(env, request, "totp");
+    await sleep(1000 + Math.random() * 2000);
+    return totpPage({ error: true });
+  }
+
+  // Success: consume the pending login, trust this device, open a session.
+  const pending = cookieValue(request, PENDING_COOKIE_NAME);
+  if (pending) await env.ORIGIN_KV.delete(`pending:${pending}`);
+  await clearFailures(env, request);
+
+  const trust = randomHex(32);
+  await env.ORIGIN_KV.put(
+    `trust:${trust}`,
+    JSON.stringify({
+      created: new Date().toISOString(),
+      ip: clientIp(request),
+      ua: request.headers.get("User-Agent") || "",
+    }),
+    { expirationTtl: TRUST_TTL_SECONDS },
+  );
+  await writeLog(env, request, "totp_success");
+  await writeLog(env, request, "gate_success");
+  return issueSession(env, request, [
+    `${TRUST_COOKIE_NAME}=${trust}; HttpOnly; Secure; SameSite=Lax; ` +
+    `Max-Age=${TRUST_TTL_SECONDS}; Path=/`,
+    `${PENDING_COOKIE_NAME}=; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Path=/`,
+  ]);
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+
+    if (url.pathname === "/__gate" && request.method === "POST") {
+      return handleGate(request, env);
+    }
+    if (url.pathname === "/__totp" && request.method === "GET") {
+      if (await hasKvToken(request, env, PENDING_COOKIE_NAME, "pending:")) {
+        return totpPage({ error: false });
+      }
+      return gatePage({ error: false, needTurnstile: false });
+    }
+    if (url.pathname === "/__totp" && request.method === "POST") {
+      return handleTotp(request, env);
+    }
+
+    if (!(await hasKvToken(request, env, COOKIE_NAME, "sess:"))) {
+      const ip = clientIp(request);
+      const failCount = parseInt((await env.ORIGIN_KV.get(`fail:${ip}`)) || "0", 10);
+      const globalFails = parseInt((await env.ORIGIN_KV.get("fail:global")) || "0", 10);
+      const needTurnstile = !!env.TURNSTILE_SECRET &&
+        (failCount >= FAILS_BEFORE_TURNSTILE || globalFails >= GLOBAL_FAILS_TURNSTILE);
+      return gatePage({ error: false, needTurnstile });
+    }
+
+    const origin = await env.ORIGIN_KV.get("origin");
+    if (!origin) {
+      return new Response("Vyline relay: origin not configured yet.", {
+        status: 503,
+        headers: { "content-type": "text/plain; charset=utf-8" },
+      });
+    }
+    const target = new URL(url.pathname + url.search, origin);
+    // Passing the original request preserves method, headers, body and
+    // WebSocket upgrades (required for Vyline calls).
+    return fetch(target, request);
+  },
+};

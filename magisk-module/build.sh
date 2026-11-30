@@ -14,7 +14,8 @@ trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$WORK/scripts" "$WORK/META-INF/com/google/android"
 cp "$HERE/module.prop" "$HERE/customize.sh" "$HERE/uninstall.sh" "$HERE/action.sh" "$WORK/"
 cp "$SRC/vyline-start.sh" "$SRC/vyline-service.sh" \
-   "$SRC/vyline-update.sh" "$SRC/ubuntu-build-rootfs.sh" "$WORK/scripts/"
+   "$SRC/vyline-update.sh" "$SRC/vyline-tunnel.sh" \
+   "$SRC/ubuntu-build-rootfs.sh" "$WORK/scripts/"
 cp "$HERE/META-INF/com/google/android/update-binary" \
    "$HERE/META-INF/com/google/android/updater-script" \
    "$WORK/META-INF/com/google/android/"

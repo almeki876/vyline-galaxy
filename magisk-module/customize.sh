@@ -10,11 +10,13 @@ mkdir -p "$BIN" /data/adb/service.d
 
 cp -f "$MODPATH/scripts/vyline-start.sh" "$BIN/vyline-start.sh"
 cp -f "$MODPATH/scripts/vyline-update.sh" "$BIN/vyline-update.sh"
+cp -f "$MODPATH/scripts/vyline-tunnel.sh" "$BIN/vyline-tunnel.sh"
 cp -f "$MODPATH/scripts/vyline-service.sh" /data/adb/service.d/vyline.sh
 set_perm "$BIN/vyline-start.sh" 0 0 0755
 set_perm "$BIN/vyline-update.sh" 0 0 0755
+set_perm "$BIN/vyline-tunnel.sh" 0 0 0755
 set_perm /data/adb/service.d/vyline.sh 0 0 0755
-ui_print "- 起動スクリプト・更新スクリプト・watchdog を配置しました"
+ui_print "- 起動スクリプト・更新スクリプト・トンネル・watchdog を配置しました"
 
 if [ -d /data/local/ubuntu/usr/local/bin ]; then
   cp -f "$MODPATH/scripts/ubuntu-build-rootfs.sh" /data/local/ubuntu/usr/local/bin/ubuntu-build-rootfs.sh

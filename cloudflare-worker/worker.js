@@ -185,7 +185,7 @@ function originDownPage() {
 <div class="card">
   <h1>Vyline</h1>
   <p>接続を張り直しています。</p>
-  <p>1分ほど待つと自動で開きます。そのままお待ちください。</p>
+  <p>つながり次第、自動で開きます。そのままお待ちください。</p>
 </div>
 </body>
 </html>`;

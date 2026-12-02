@@ -2,7 +2,10 @@
 # =====================================================================
 # vyline-setup-all.sh — Vyline 一括セットアップ (Galaxy A30 / root)
 #
-# 実行方法 (Termux):
+# 実行方法 (Termux) — ファイル不要の1行:
+#   su -c '/data/data/com.termux/files/usr/bin/curl -Ls https://raw.githubusercontent.com/almeki876/vyline-galaxy/main/vyline-setup-all.sh | /system/bin/sh'
+#
+# ファイルに落として実行する場合:
 #   curl -L -o ~/vyline-setup-all.sh https://raw.githubusercontent.com/almeki876/vyline-galaxy/main/vyline-setup-all.sh
 #   su
 #   sh /data/data/com.termux/files/home/vyline-setup-all.sh
@@ -86,7 +89,7 @@ TOKBYTES=0
 [ -f "$BASE/cf-token" ] && TOKBYTES=$($BB wc -c < "$BASE/cf-token" 2>/dev/null || echo 0)
 if [ "${TOKBYTES:-0}" -lt 40 ]; then
   echo "cf-token が未保存です。トークンの値を貼り付けて Enter を押してください:"
-  read -r TOKENLINE || die "入力が読めませんでした"
+  read -r TOKENLINE < /dev/tty || die "入力が読めませんでした"
   [ -n "$TOKENLINE" ] || die "空でした。もう一度実行してください"
   printf '%s\n' "$TOKENLINE" > "$BASE/cf-token"
   echo "cf-token を保存しました"

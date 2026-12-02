@@ -2,13 +2,12 @@
 # =====================================================================
 # vyline-setup-all.sh — Vyline 一括セットアップ (Galaxy A30 / root)
 #
-# 実行方法 (Termux) — ファイル不要の1行:
-#   su -c '/data/data/com.termux/files/usr/bin/curl -Ls https://raw.githubusercontent.com/almeki876/vyline-galaxy/main/vyline-setup-all.sh | /system/bin/sh'
+# 実行方法 (Termux) — 1行:
+#   su -c 'mkdir -p /data/local/vyline && /data/data/com.termux/files/usr/bin/curl -Ls -o /data/local/vyline/vyline-setup-all.sh https://raw.githubusercontent.com/almeki876/vyline-galaxy/main/vyline-setup-all.sh && sh /data/local/vyline/vyline-setup-all.sh'
 #
-# ファイルに落として実行する場合:
-#   curl -L -o ~/vyline-setup-all.sh https://raw.githubusercontent.com/almeki876/vyline-galaxy/main/vyline-setup-all.sh
-#   su
-#   sh /data/data/com.termux/files/home/vyline-setup-all.sh
+# ※ パイプ実行 (curl | sh) はしないこと。この起動方法では端末 (/dev/tty) が
+#   使えず、トークン入力が読めない。ファイルに落として実行すれば標準入力が
+#   キーボードにつながる。
 #
 # 行うこと:
 #   1. tunnel.conf の作成、cf-token の保存 (未保存なら最初に貼り付けを確認しながら受け付ける)
@@ -60,7 +59,7 @@ else
     TOKENLINE=""
     while [ -z "$TOKENLINE" ]; do
       echo "トークンの値を貼り付けて Enter を押してください (空行は読み飛ばします):"
-      read -r TOKENLINE < /dev/tty || die "入力が読めませんでした"
+      read -r TOKENLINE || die "入力が読めませんでした"
     done
     TLEN=${#TOKENLINE}
     echo "読み取った長さ: $TLEN 文字"
@@ -69,7 +68,7 @@ else
       continue
     fi
     echo "この内容で保存しますか？ [y と Enter で保存 / それ以外でもう一度]"
-    read -r ANSWER < /dev/tty || die "入力が読めませんでした"
+    read -r ANSWER || die "入力が読めませんでした"
     if [ "$ANSWER" = "y" ]; then
       printf '%s\n' "$TOKENLINE" > "$BASE/cf-token"
       echo "cf-token を保存しました"

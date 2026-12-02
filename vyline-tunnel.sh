@@ -147,6 +147,25 @@ extract_url() {
   $BB grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$CFLOG" 2>/dev/null | $BB tail -n 1
 }
 
+# ---- DNS ラッパーの選択 ---------------------------------------------------
+# Android 側には /etc/resolv.conf が無く、cloudflared は名前解決できない。
+# unshare が使える場合は vyline-cloudflared-ns.sh 経由で起動し、
+# マウント名前空間の中にだけ resolv.conf を用意する。
+NSHELPER=$BIN/vyline-cloudflared-ns.sh
+UNSHARE=""
+if [ -x "$NSHELPER" ]; then
+  if $BB unshare -m true 2>/dev/null; then
+    UNSHARE="$BB unshare -m"
+  elif /system/bin/toybox unshare -m true 2>/dev/null; then
+    UNSHARE="/system/bin/toybox unshare -m"
+  fi
+fi
+if [ -n "$UNSHARE" ]; then
+  log "DNS wrapper enabled (unshare + resolv.conf)"
+else
+  log "WARN: DNS wrapper unavailable; starting cloudflared directly"
+fi
+
 # ---- 監視ループ ---------------------------------------------------------
 log "tunnel supervisor started"
 while true; do
@@ -159,8 +178,14 @@ while true; do
 
   : > "$CFLOG"
   log "starting cloudflared -> http://$IP:3000"
-  "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate \
-    >> "$CFLOG" 2>&1 &
+  if [ -n "$UNSHARE" ]; then
+    $UNSHARE /system/bin/sh "$NSHELPER" \
+      "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate \
+      >> "$CFLOG" 2>&1 &
+  else
+    "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate \
+      >> "$CFLOG" 2>&1 &
+  fi
   CF_PID=$!
 
   # URL の発行を最大 90 秒待つ

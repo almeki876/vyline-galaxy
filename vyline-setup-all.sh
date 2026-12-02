@@ -122,6 +122,7 @@ fetch() {
 say "2/5 バイナリとスクリプトの配置"
 fetch "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" "$TMP/cloudflared"
 fetch "$RAW/vyline-tunnel.sh"  "$TMP/vyline-tunnel.sh"
+fetch "$RAW/vyline-cloudflared-ns.sh" "$TMP/vyline-cloudflared-ns.sh"
 fetch "$RAW/vyline-start.sh"   "$TMP/vyline-start.sh"
 fetch "$RAW/vyline-update.sh"  "$TMP/vyline-update.sh"
 fetch "$RAW/vyline-service.sh" "$TMP/vyline-service.sh"
@@ -129,11 +130,12 @@ fetch "$RAW/ubuntu-build-rootfs.sh" "$TMP/ubuntu-build-rootfs.sh"
 
 cp "$TMP/cloudflared"     "$BIN/cloudflared"
 cp "$TMP/vyline-tunnel.sh"  "$BIN/vyline-tunnel.sh"
+cp "$TMP/vyline-cloudflared-ns.sh" "$BIN/vyline-cloudflared-ns.sh"
 cp "$TMP/vyline-start.sh"   "$BIN/vyline-start.sh"
 cp "$TMP/vyline-update.sh"  "$BIN/vyline-update.sh"
 cp "$TMP/vyline-service.sh" /data/adb/service.d/vyline.sh
-chmod 755 "$BIN/cloudflared" "$BIN/vyline-tunnel.sh" "$BIN/vyline-start.sh" \
-          "$BIN/vyline-update.sh" /data/adb/service.d/vyline.sh
+chmod 755 "$BIN/cloudflared" "$BIN/vyline-tunnel.sh" "$BIN/vyline-cloudflared-ns.sh" \
+          "$BIN/vyline-start.sh" "$BIN/vyline-update.sh" /data/adb/service.d/vyline.sh
 if [ -d /data/local/ubuntu/usr/local/bin ]; then
   cp "$TMP/ubuntu-build-rootfs.sh" /data/local/ubuntu/usr/local/bin/
   chmod 755 /data/local/ubuntu/usr/local/bin/ubuntu-build-rootfs.sh
@@ -169,6 +171,25 @@ fi
 
 # ---- 5. watchdog 起動 -----------------------------------------------------
 say "5/5 watchdog とトンネルの起動"
+# 旧版のトンネル監視が動いていたら止める (watchdog が新版で起動し直す)
+if [ -f "$BASE/tunnel.pid" ]; then
+  TP=$(cat "$BASE/tunnel.pid" 2>/dev/null)
+  case "$TP" in
+    ''|*[!0-9]*) ;;
+    *) if kill -0 "$TP" 2>/dev/null; then
+         echo "旧いトンネル監視 (pid $TP) を止めます"
+         kill "$TP" 2>/dev/null
+       fi ;;
+  esac
+fi
+for p in /proc/[0-9]*; do
+  if $BB grep -qa 'cloudflared' "$p/cmdline" 2>/dev/null; then
+    CPID=$(basename "$p")
+    echo "旧い cloudflared (pid $CPID) を止めます"
+    kill "$CPID" 2>/dev/null
+  fi
+done
+sleep 2
 ALREADY=0
 for p in /proc/[0-9]*; do
   if $BB grep -qa 'vyline-service' "$p/cmdline" 2>/dev/null; then ALREADY=1; fi

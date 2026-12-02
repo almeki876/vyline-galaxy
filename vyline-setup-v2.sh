@@ -85,6 +85,7 @@ fetch "$RAW/vyline-service2.sh" "$TMP/vyline-service2.sh"
 fetch "$RAW/vyline-tunnel2.sh" "$TMP/vyline-tunnel2.sh"
 fetch "$RAW/vyline-start.sh" "$TMP/vyline-start.sh"
 fetch "$RAW/vyline-update.sh" "$TMP/vyline-update.sh"
+fetch "$RAW/vyline-sync-scripts.sh" "$TMP/vyline-sync-scripts.sh"
 fetch "$RAW/ubuntu-install-cloudflared.sh" "$TMP/ubuntu-install-cloudflared.sh"
 fetch "$RAW/ubuntu-build-rootfs.sh" "$TMP/ubuntu-build-rootfs.sh"
 
@@ -92,6 +93,7 @@ install_file "$TMP/vyline-service2.sh" "$SERVICE_D/vyline.sh" 0755
 install_file "$TMP/vyline-tunnel2.sh" "$BIN/vyline-tunnel2.sh" 0755
 install_file "$TMP/vyline-start.sh" "$BIN/vyline-start.sh" 0755
 install_file "$TMP/vyline-update.sh" "$BIN/vyline-update.sh" 0755
+install_file "$TMP/vyline-sync-scripts.sh" "$BIN/vyline-sync-scripts.sh" 0755
 install_file "$TMP/ubuntu-install-cloudflared.sh" "$UBUNTU/usr/local/bin/ubuntu-install-cloudflared.sh" 0755
 install_file "$TMP/ubuntu-build-rootfs.sh" "$UBUNTU/usr/local/bin/ubuntu-build-rootfs.sh" 0755
 say "段階1: 完了"

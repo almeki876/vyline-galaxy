@@ -167,6 +167,12 @@ trap 'rm -f "$FLAG"' 0
 
 log "=== update check started ==="
 
+# スクリプト自体の同期 (失敗してもイメージ更新は続ける)
+if [ -x "$BIN/vyline-sync-scripts.sh" ]; then
+  /system/bin/sh "$BIN/vyline-sync-scripts.sh" >> "$ULOG" 2>&1 \
+    || log "WARN: スクリプト同期に失敗しました (イメージ更新は続けます)"
+fi
+
 # ---- 状態ファイルの受け渡し準備 -----------------------------------------
 # 現在のイメージ ID を Ubuntu 側から読める場所へ渡す
 mkdir -p "$BUILD"

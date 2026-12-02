@@ -55,27 +55,44 @@ if [ "${TOKBYTES:-0}" -ge 40 ]; then
   echo "cf-token は保存済みです ($TOKBYTES バイト)"
 else
   echo "cf-token が未保存です"
-  while true; do
-    TOKENLINE=""
-    while [ -z "$TOKENLINE" ]; do
-      echo "トークンの値を貼り付けて Enter を押してください (空行は読み飛ばします):"
-      read -r TOKENLINE || die "入力が読めませんでした"
+  SAVED=0
+  # まずクリップボードから試す (Termux:API がある場合、貼り付け不要)
+  TCB=/data/data/com.termux/files/usr/bin/termux-clipboard-get
+  if [ -x "$TCB" ]; then
+    CLIP=$("$TCB" 2>/dev/null | tr -d '[:space:]')
+    if [ "${#CLIP}" -ge 40 ]; then
+      printf '%s\n' "$CLIP" > "$BASE/cf-token"
+      echo "クリップボードから cf-token を保存しました (${#CLIP} 文字)"
+      SAVED=1
+    fi
+  fi
+  # 貼り付けで受け付ける: 行ごとに連結し、空行で確定。確認入力はなし
+  TRY=0
+  while [ "$SAVED" = "0" ] && [ $TRY -lt 3 ]; do
+    TRY=$((TRY + 1))
+    echo "トークンを貼り付けてください。途中で切れて何行になっても構いません"
+    echo "貼り終わったら、空行で Enter を押してください:"
+    ACC=""
+    while true; do
+      LINE=""
+      read -r LINE || break
+      if [ -z "$LINE" ]; then
+        [ -n "$ACC" ] && break
+        continue
+      fi
+      CLEAN=$(printf '%s' "$LINE" | tr -d '[:space:]')
+      ACC="$ACC$CLEAN"
+      echo "  現在 ${#ACC} 文字"
     done
-    TLEN=${#TOKENLINE}
-    echo "読み取った長さ: $TLEN 文字"
-    if [ "$TLEN" -lt 40 ]; then
-      echo "短すぎます。もう一度お願いします"
-      continue
+    if [ "${#ACC}" -ge 40 ]; then
+      printf '%s\n' "$ACC" > "$BASE/cf-token"
+      echo "cf-token を保存しました (${#ACC} 文字)"
+      SAVED=1
+    else
+      echo "短すぎます (${#ACC} 文字)。もう一度お願いします"
     fi
-    echo "この内容で保存しますか？ [y と Enter で保存 / それ以外でもう一度]"
-    read -r ANSWER || die "入力が読めませんでした"
-    if [ "$ANSWER" = "y" ]; then
-      printf '%s\n' "$TOKENLINE" > "$BASE/cf-token"
-      echo "cf-token を保存しました"
-      break
-    fi
-    echo "入れ直します"
   done
+  [ "$SAVED" = "1" ] || die "cf-token を保存できませんでした"
 fi
 chmod 600 "$BASE/cf-token"
 

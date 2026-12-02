@@ -98,14 +98,24 @@ chmod 600 "$BASE/cf-token"
 
 fetch() {
   # fetch <url> <dest> — Termux ホームに同名ファイルがあれば再利用する
+  # DNS が不安定な回線向けに最大6回まで再試行する
   URL="$1"; DEST="$2"; NAME=$(basename "$DEST")
   if [ -s "$DL/$NAME" ]; then
     echo "再利用: $DL/$NAME"
     cp "$DL/$NAME" "$DEST"
     return 0
   fi
-  echo "ダウンロード: $URL"
-  "$CURL" -fL -o "$DEST" "$URL" || die "ダウンロードに失敗しました: $URL"
+  TRY=1
+  while [ $TRY -le 6 ]; do
+    echo "ダウンロード (試行 $TRY): $URL"
+    if "$CURL" -fL --connect-timeout 20 -o "$DEST" "$URL"; then
+      return 0
+    fi
+    echo "失敗しました。5秒待って再試行します"
+    sleep 5
+    TRY=$((TRY + 1))
+  done
+  die "ダウンロードに失敗しました: $URL"
 }
 
 # ---- 2. ダウンロードと配置 ----------------------------------------------

@@ -164,29 +164,18 @@ function plain(status, text) {
 }
 
 // Shown when the phone-side tunnel is (temporarily) unreachable, in
-// place of the raw Cloudflare error page. Auto-reloads every 30s so
-// the visitor lands on Vyline as soon as the tunnel is back.
+// place of the raw Cloudflare error page. Deliberately plain: one
+// factual line, auto-reload every 30s.
 function originDownPage() {
   const html = `<!DOCTYPE html>
 <html lang="ja">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="refresh" content="30">
 <title>Vyline</title>
-<style>
-  body { font-family: sans-serif; background: #111; color: #eee;
-         display: flex; align-items: center; justify-content: center;
-         min-height: 100vh; margin: 0; }
-  .card { text-align: center; padding: 2em; }
-</style>
 </head>
 <body>
-<div class="card">
-  <h1>Vyline</h1>
-  <p>接続を張り直しています。</p>
-  <p>つながり次第、自動で開きます。そのままお待ちください。</p>
-</div>
+<p>Vyline: トンネル未接続。このページは30秒ごとに自動で再読み込みされます。</p>
 </body>
 </html>`;
   return new Response(html, {

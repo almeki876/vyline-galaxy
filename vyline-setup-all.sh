@@ -97,8 +97,9 @@ fi
 chmod 600 "$BASE/cf-token"
 
 fetch() {
-  # fetch <url> <dest> — Termux ホームに同名ファイルがあれば再利用する
-  # DNS が不安定な回線向けに最大6回まで再試行する
+  # fetch <url> <dest> — スクリプト用: 毎回新しく取る (小さいため)。
+  # DNS が不安定な回線向けに最大6回まで再試行し、全部失敗したら
+  # 前回の残りがあればそれで続行する
   URL="$1"; DEST="$2"; NAME=$(basename "$DEST")
   if [ -s "$DL/$NAME" ]; then
     echo "再利用: $DL/$NAME"
@@ -115,7 +116,27 @@ fetch() {
     sleep 5
     TRY=$((TRY + 1))
   done
+  if [ -s "$DEST" ]; then
+    echo "警告: 新しく取れなかったため、前回の残りを使います: $DEST"
+    return 0
+  fi
   die "ダウンロードに失敗しました: $URL"
+}
+
+fetch_big() {
+  # fetch_big <url> <dest> <installed> — 大きいバイナリ用:
+  # 設置済みが動けば取り直さない。前回の残りがあればそれを使う
+  URL="$1"; DEST="$2"; INST="$3"
+  if [ -x "$INST" ] && "$INST" --version >/dev/null 2>&1; then
+    echo "設置済みを再利用します: $INST"
+    cp "$INST" "$DEST"
+    return 0
+  fi
+  if [ -s "$DEST" ]; then
+    echo "前回の残りを再利用します: $DEST"
+    return 0
+  fi
+  fetch "$URL" "$DEST"
 }
 
 # ---- 2. ダウンロードと配置 ----------------------------------------------
@@ -140,7 +161,7 @@ for p in /proc/[0-9]*; do
   fi
 done
 sleep 2
-fetch "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" "$TMP/cloudflared"
+fetch_big "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" "$TMP/cloudflared" "$BIN/cloudflared"
 fetch "$RAW/vyline-tunnel.sh"  "$TMP/vyline-tunnel.sh"
 fetch "$RAW/vyline-cloudflared-ns.sh" "$TMP/vyline-cloudflared-ns.sh"
 fetch "$RAW/vyline-start.sh"   "$TMP/vyline-start.sh"

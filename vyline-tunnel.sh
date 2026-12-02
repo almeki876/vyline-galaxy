@@ -144,7 +144,10 @@ kv_put_origin() {
 }
 
 extract_url() {
-  $BB grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' "$CFLOG" 2>/dev/null | $BB tail -n 1
+  # 注意: エラー文中の https://api.trycloudflare.com も同じ形をしているため、
+  # それを含む行を先に除いてから発行済み URL を拾う
+  $BB grep -v 'api\.trycloudflare\.com' "$CFLOG" 2>/dev/null \
+    | $BB grep -o 'https://[a-z0-9-]*\.trycloudflare\.com' | $BB tail -n 1
 }
 
 # ---- DNS ラッパーの選択 ---------------------------------------------------
@@ -178,12 +181,15 @@ while true; do
 
   : > "$CFLOG"
   log "starting cloudflared -> http://$IP:3000"
+  # SSL_CERT_DIR: Go 製 cloudflared は Linux の証明書置き場 (/etc/ssl/certs) を
+  # 探すため、Android の証明書置き場を環境変数で教える (TLS 検証エラー対策)
   if [ -n "$UNSHARE" ]; then
-    $UNSHARE /system/bin/sh "$NSHELPER" \
+    SSL_CERT_DIR=/system/etc/security/cacerts $UNSHARE /system/bin/sh "$NSHELPER" \
       "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate \
       >> "$CFLOG" 2>&1 &
   else
-    "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate \
+    SSL_CERT_DIR=/system/etc/security/cacerts \
+      "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate \
       >> "$CFLOG" 2>&1 &
   fi
   CF_PID=$!

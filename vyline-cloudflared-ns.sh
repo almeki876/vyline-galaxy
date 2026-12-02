@@ -33,6 +33,9 @@ $BB mount --bind /system/etc/security "$STAGE/security" 2>/dev/null
 $BB mount -t tmpfs tmpfs /system/etc || exit 1
 mkdir -p /system/etc/security
 $BB mount --bind "$STAGE/security" /system/etc/security 2>/dev/null
+# Go の証明書探し (/etc/ssl/certs) にも Android の証明書置き場をつないでおく
+mkdir -p /system/etc/ssl
+$BB mount --bind "$STAGE/security/cacerts" /system/etc/ssl/certs 2>/dev/null
 printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\noptions use-vc\n' > /system/etc/resolv.conf
 
 exec "$@"

@@ -170,6 +170,12 @@ else
 fi
 
 # ---- 監視ループ ---------------------------------------------------------
+# 再起動間隔は指数バックオフにする (15秒→最大600秒)。
+# 固定10秒で作り直し続けると Cloudflare 側の発行レート制限 (HTTP 429) に
+# 当たり、落ちる→作る→拒否される の悪循環になる (2026-12-02 実機で確認)。
+# 300秒以上保った接続は「安定した」とみなして間隔を初期値に戻す。
+# --protocol http2: 既定の QUIC (UDP) が通らない WLAN でも TCP で張る。
+BACKOFF=15
 log "tunnel supervisor started"
 while true; do
   IP=$(lan_ip)
@@ -180,16 +186,17 @@ while true; do
   fi
 
   : > "$CFLOG"
+  RUN_START=$(date +%s)
   log "starting cloudflared -> http://$IP:3000"
   # SSL_CERT_DIR: Go 製 cloudflared は Linux の証明書置き場 (/etc/ssl/certs) を
   # 探すため、Android の証明書置き場を環境変数で教える (TLS 検証エラー対策)
   if [ -n "$UNSHARE" ]; then
     SSL_CERT_DIR=/system/etc/security/cacerts $UNSHARE /system/bin/sh "$NSHELPER" \
-      "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate \
+      "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate --protocol http2 \
       >> "$CFLOG" 2>&1 &
   else
     SSL_CERT_DIR=/system/etc/security/cacerts \
-      "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate \
+      "$CLOUDFLARED" tunnel --url "http://$IP:3000" --no-autoupdate --protocol http2 \
       >> "$CFLOG" 2>&1 &
   fi
   CF_PID=$!
@@ -229,6 +236,15 @@ while true; do
   while kill -0 "$CF_PID" 2>/dev/null; do
     sleep 10
   done
-  log "cloudflared exited; restarting in 10s"
-  sleep 10
+  RAN=$(( $(date +%s) - RUN_START ))
+  if [ "$RAN" -ge 300 ]; then
+    BACKOFF=15
+  fi
+  if grep -q 'status 429' "$CFLOG" 2>/dev/null && [ "$BACKOFF" -lt 300 ]; then
+    BACKOFF=300
+  fi
+  log "cloudflared exited (ran ${RAN}s); restarting in ${BACKOFF}s"
+  sleep "$BACKOFF"
+  BACKOFF=$((BACKOFF * 2))
+  [ "$BACKOFF" -gt 600 ] && BACKOFF=600
 done

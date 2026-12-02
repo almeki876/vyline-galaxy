@@ -29,7 +29,11 @@
 #      しない (恒久オフのスイッチ)。
 #   5. 登録した URL が実際に通信できるかを定期確認し、応答が無い
 #      状態が続けば cloudflared を作り直す (登録だけ済んで死んでいる
-#      状態を放置しない)。
+#      状態を放置しない)。判定では 000 (接続不可) に加え、Cloudflare
+#      が返す 530 (トンネル未接続) と 502 (origin 到達不可) も死と
+#      数える。プロセスが生きていても入口が壊れている状態を取り逃が
+#      さないため。また KV の origin が現在の URL とずれていたら
+#      (登録の失敗や取り残し) 定期確認のついでに登録し直す。
 #
 # 前提:
 #   - Ubuntu の rootfs が /data/local/ubuntu にあり、その中に
@@ -192,7 +196,7 @@ kv_put_origin() {
     return 1
   fi
   API="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/storage/kv/namespaces/$CF_KV_NAMESPACE_ID/values/origin"
-  RESP=$("$CURL" -s -X PUT "$API" \
+  RESP=$("$CURL" -s -m 20 -X PUT "$API" \
     -H "Authorization: Bearer $CF_TOKEN" \
     -H "Content-Type: text/plain" \
     --data-binary "$URL" 2>/dev/null)
@@ -205,6 +209,21 @@ kv_put_origin() {
       log "ERROR: KV update failed: $RESP"
       return 1
       ;;
+  esac
+}
+
+kv_get_origin() {
+  # KV に登録されている origin を返す。読めなければ空。
+  CURL=$(find_curl)
+  if [ -z "$CURL" ]; then
+    return 0
+  fi
+  API="https://api.cloudflare.com/client/v4/accounts/$CF_ACCOUNT_ID/storage/kv/namespaces/$CF_KV_NAMESPACE_ID/values/origin"
+  VAL=$("$CURL" -s -m 20 "$API" \
+    -H "Authorization: Bearer $CF_TOKEN" 2>/dev/null)
+  case "$VAL" in
+    https://*) echo "$VAL" ;;
+    *) echo "" ;;
   esac
 }
 
@@ -280,11 +299,13 @@ while true; do
     sleep 2
   done
 
+  KV_OK=0
   if [ -n "$URL" ]; then
     echo "$URL" > "$URLFILE"
     TRY=0
     while [ $TRY -lt 3 ]; do
       if kv_put_origin "$URL"; then
+        KV_OK=1
         break
       fi
       TRY=$((TRY + 1))
@@ -296,21 +317,27 @@ while true; do
   fi
 
   # 生存監視: プロセスの有無に加え、登録した URL が実際に通信できるか
-  # を60秒ごとに確かめる。HTTP 応答が何かしら返れば (403 でも) トンネル
-  # は生きているとみなす。接続自体ができない状態が3回続いたら作り直す。
+  # を60秒ごとに確かめる。通常の HTTP 応答 (403 でも) が返ればトンネル
+  # は生きているとみなす。ただし 000 (接続不可) のほか、Cloudflare が
+  # 返す 530 (トンネル未接続) と 502 (origin 到達不可) は、プロセスが
+  # 生きていても入口が壊れている印なので死と数える。死が3回続いたら
+  # 作り直す。あわせて、KV の origin が現在の URL とずれていたら
+  # (起動時の登録が失敗したまま等) ここで登録し直す。
   CURL=$(find_curl)
   DEAD=0
   CHECK_EVERY=0
+  CHECKS=0
   while kill -0 "$CF_PID" 2>/dev/null; do
     sleep 10
     if [ -n "$URL" ] && [ -n "$CURL" ]; then
       CHECK_EVERY=$((CHECK_EVERY + 10))
       if [ "$CHECK_EVERY" -ge 60 ]; then
         CHECK_EVERY=0
+        CHECKS=$((CHECKS + 1))
         CODE=$("$CURL" -s -o /dev/null -m 15 -w '%{http_code}' "$URL/healthz" 2>/dev/null)
-        if [ -z "$CODE" ] || [ "$CODE" = "000" ]; then
+        if [ -z "$CODE" ] || [ "$CODE" = "000" ] || [ "$CODE" = "530" ] || [ "$CODE" = "502" ]; then
           DEAD=$((DEAD + 1))
-          log "WARN: tunnel health check failed ($DEAD/3)"
+          log "WARN: tunnel health check failed (code=$CODE, $DEAD/3)"
           if [ "$DEAD" -ge 3 ]; then
             log "tunnel unresponsive; restarting cloudflared"
             kill "$CF_PID" 2>/dev/null
@@ -318,6 +345,22 @@ while true; do
           fi
         else
           DEAD=0
+        fi
+        # KV のずれ直し: 未登録なら毎回、登録済みなら5回に1回照合する
+        if [ "$KV_OK" = "0" ]; then
+          if kv_put_origin "$URL"; then
+            KV_OK=1
+          fi
+        elif [ $((CHECKS % 5)) -eq 0 ]; then
+          CUR=$(kv_get_origin)
+          if [ -n "$CUR" ] && [ "$CUR" != "$URL" ]; then
+            log "WARN: KV origin drift ($CUR != $URL); re-registering"
+            if kv_put_origin "$URL"; then
+              :
+            else
+              KV_OK=0
+            fi
+          fi
         fi
       fi
     fi

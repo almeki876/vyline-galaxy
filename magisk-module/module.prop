@@ -1,6 +1,6 @@
 id=vyline_galaxy
 name=Vyline Galaxy (SCV43) 運用スクリプト
-version=v1.1.0
-versionCode=2
+version=v1.2.0
+versionCode=3
 author=almeki876
-description=Vyline を Galaxy SCV43 (rooted / stock kernel) で常駐運用するスクリプト一式を配置します。起動 watchdog (service.d)、深夜 02:00 の自動更新、rootfs 構築スクリプトを含みます。Magisk の Action ボタンを押すと、その場で最新版を確認して入れ替えます。Vyline 本体の rootfs と Ubuntu 環境が /data/local に構築済みであることが前提です。
+description=Vyline を Galaxy SCV43 (rooted / stock kernel) で常駐運用するスクリプト一式を配置します。堅牢版 watchdog (service2: 起動時記録の保存、boot 回数サーキットブレーカ、段階起動)、起動時と深夜 02:00 の自動更新、スクリプト自体の自動同期、発行抑制付きトンネル (tunnel2)、rootfs 構築スクリプトを含みます。Magisk の Action ボタンを押すと、その場で最新版を確認して入れ替えます。Vyline 本体の rootfs と Ubuntu 環境が /data/local に構築済みであることが前提です。

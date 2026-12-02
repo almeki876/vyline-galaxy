@@ -163,6 +163,41 @@ function plain(status, text) {
   });
 }
 
+// Shown when the phone-side tunnel is (temporarily) unreachable, in
+// place of the raw Cloudflare error page. Auto-reloads every 30s so
+// the visitor lands on Vyline as soon as the tunnel is back.
+function originDownPage() {
+  const html = `<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="30">
+<title>Vyline</title>
+<style>
+  body { font-family: sans-serif; background: #111; color: #eee;
+         display: flex; align-items: center; justify-content: center;
+         min-height: 100vh; margin: 0; }
+  .card { text-align: center; padding: 2em; }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>Vyline</h1>
+  <p>接続を張り直しています。</p>
+  <p>1分ほど待つと自動で開きます。そのままお待ちください。</p>
+</div>
+</body>
+</html>`;
+  return new Response(html, {
+    status: 503,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "retry-after": "30",
+    },
+  });
+}
+
 async function getJson(env, key) {
   const raw = await env.ORIGIN_KV.get(key);
   if (!raw) return null;
@@ -452,14 +487,28 @@ export default {
 
     const origin = await env.ORIGIN_KV.get("origin");
     if (!origin) {
-      return new Response("Vyline relay: origin not configured yet.", {
-        status: 503,
-        headers: { "content-type": "text/plain; charset=utf-8" },
-      });
+      return originDownPage();
     }
     const target = new URL(url.pathname + url.search, origin);
     // Passing the original request preserves method, headers, body and
     // WebSocket upgrades (required for Vyline calls).
-    return fetch(target, request);
+    let resp;
+    try {
+      resp = await fetch(target, request);
+    } catch (e) {
+      await writeLog(env, request, "origin_down", "fetch threw");
+      return originDownPage();
+    }
+    // A dead Quick Tunnel hostname surfaces as a Cloudflare origin
+    // error (HTTP 530; the visitor-facing pages say Error 1016/1033).
+    // Vyline itself never emits 530, so only that status is replaced
+    // with a calm "reconnecting" page; every genuine Vyline response
+    // (including its own 503s and WebSocket 101 upgrades) passes
+    // through untouched.
+    if (resp.status === 530) {
+      await writeLog(env, request, "origin_down", "status=530");
+      return originDownPage();
+    }
+    return resp;
   },
 };

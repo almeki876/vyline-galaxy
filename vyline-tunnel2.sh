@@ -18,8 +18,10 @@
 #      WLAN では通らず、接続が短時間で落ち続けた。
 #   3. 再起動は指数バックオフ (15秒→最大600秒)。固定10秒で作り直し
 #      続けた結果、Cloudflare の発行レート制限 (HTTP 429) に当たり
-#      悪循環になった反省から。429 を見たら最低300秒空ける。
-#      300秒以上保った接続は安定したとみなし間隔を初期値に戻す。
+#      悪循環になった反省から。300秒以上保った接続は安定したとみなし
+#      間隔を初期値に戻す。発行自体が失敗した場合は枠を温めないよう
+#      もっと大きく空ける: 429 なら30分→60分 (上限)、それ以外の
+#      発行失敗でも10分→20分→30分 (上限)。
 #   4. 再起動ループのブレーキ: 端末の起動が1時間に3回以上あったら、
 #      トンネルは自動では起動しない (ログに理由を残して終了する)。
 #      万一この仕組み自体が端末の再起動を招いても、無限には続かない。
@@ -241,6 +243,8 @@ prepare_ubuntu() {
 
 # ---- 監視ループ -------------------------------------------------------------
 BACKOFF=15
+FAIL429=0
+FAILPROV=0
 prepare_ubuntu
 log "tunnel2 supervisor started"
 while true; do
@@ -320,14 +324,38 @@ while true; do
   done
 
   RAN=$(( $(date +%s) - RUN_START ))
-  if [ "$RAN" -ge 300 ]; then
+  if [ -n "$URL" ]; then
+    # 発行まで成功したトンネルが落ちた。発行の失敗ではないので
+    # 失敗カウンタを戻し、従来どおりの短い間隔で作り直す。
+    FAIL429=0
+    FAILPROV=0
+    if [ "$RAN" -ge 300 ]; then
+      BACKOFF=15
+    fi
+    WAIT_NEXT=$BACKOFF
+    BACKOFF=$((BACKOFF * 2))
+    [ "$BACKOFF" -gt 600 ] && BACKOFF=600
+  elif grep -q 'status 429' "$CFLOG" 2>/dev/null; then
+    # 発行制限 (429): 枠を温めないよう大きく空ける。30分→60分 (上限)。
+    FAIL429=$((FAIL429 + 1))
+    FAILPROV=0
     BACKOFF=15
+    if [ "$FAIL429" -ge 2 ]; then
+      WAIT_NEXT=3600
+    else
+      WAIT_NEXT=1800
+    fi
+  else
+    # 発行失敗 (429 以外: タイムアウト等): 10分→20分→30分 (上限)。
+    FAILPROV=$((FAILPROV + 1))
+    FAIL429=0
+    BACKOFF=15
+    case "$FAILPROV" in
+      1) WAIT_NEXT=600 ;;
+      2) WAIT_NEXT=1200 ;;
+      *) WAIT_NEXT=1800 ;;
+    esac
   fi
-  if grep -q 'status 429' "$CFLOG" 2>/dev/null && [ "$BACKOFF" -lt 300 ]; then
-    BACKOFF=300
-  fi
-  log "cloudflared exited (ran ${RAN}s); restarting in ${BACKOFF}s"
-  sleep "$BACKOFF"
-  BACKOFF=$((BACKOFF * 2))
-  [ "$BACKOFF" -gt 600 ] && BACKOFF=600
+  log "cloudflared exited (ran ${RAN}s); restarting in ${WAIT_NEXT}s"
+  sleep "$WAIT_NEXT"
 done

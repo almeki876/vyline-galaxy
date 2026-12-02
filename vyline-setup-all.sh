@@ -120,6 +120,26 @@ fetch() {
 
 # ---- 2. ダウンロードと配置 ----------------------------------------------
 say "2/5 バイナリとスクリプトの配置"
+# 実行中のファイルを上書きすると "Text file is busy" になるため、
+# 先に旧いトンネル監視と cloudflared を止める (watchdog が後で新版を起動する)
+if [ -f "$BASE/tunnel.pid" ]; then
+  TP=$(cat "$BASE/tunnel.pid" 2>/dev/null)
+  case "$TP" in
+    ''|*[!0-9]*) ;;
+    *) if kill -0 "$TP" 2>/dev/null; then
+         echo "旧いトンネル監視 (pid $TP) を止めます"
+         kill "$TP" 2>/dev/null
+       fi ;;
+  esac
+fi
+for p in /proc/[0-9]*; do
+  if $BB grep -qa 'cloudflared' "$p/cmdline" 2>/dev/null; then
+    CPID=$(basename "$p")
+    echo "旧い cloudflared (pid $CPID) を止めます"
+    kill "$CPID" 2>/dev/null
+  fi
+done
+sleep 2
 fetch "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" "$TMP/cloudflared"
 fetch "$RAW/vyline-tunnel.sh"  "$TMP/vyline-tunnel.sh"
 fetch "$RAW/vyline-cloudflared-ns.sh" "$TMP/vyline-cloudflared-ns.sh"
@@ -128,17 +148,18 @@ fetch "$RAW/vyline-update.sh"  "$TMP/vyline-update.sh"
 fetch "$RAW/vyline-service.sh" "$TMP/vyline-service.sh"
 fetch "$RAW/ubuntu-build-rootfs.sh" "$TMP/ubuntu-build-rootfs.sh"
 
-cp "$TMP/cloudflared"     "$BIN/cloudflared"
-cp "$TMP/vyline-tunnel.sh"  "$BIN/vyline-tunnel.sh"
-cp "$TMP/vyline-cloudflared-ns.sh" "$BIN/vyline-cloudflared-ns.sh"
-cp "$TMP/vyline-start.sh"   "$BIN/vyline-start.sh"
-cp "$TMP/vyline-update.sh"  "$BIN/vyline-update.sh"
-cp "$TMP/vyline-service.sh" /data/adb/service.d/vyline.sh
-chmod 755 "$BIN/cloudflared" "$BIN/vyline-tunnel.sh" "$BIN/vyline-cloudflared-ns.sh" \
-          "$BIN/vyline-start.sh" "$BIN/vyline-update.sh" /data/adb/service.d/vyline.sh
+# 配置は「別名で書いてから rename」で行う (実行中でも Text file is busy にならない)
+install_file() {
+  cp "$1" "$2.new" && chmod 755 "$2.new" && mv "$2.new" "$2"
+}
+install_file "$TMP/cloudflared"     "$BIN/cloudflared"
+install_file "$TMP/vyline-tunnel.sh"  "$BIN/vyline-tunnel.sh"
+install_file "$TMP/vyline-cloudflared-ns.sh" "$BIN/vyline-cloudflared-ns.sh"
+install_file "$TMP/vyline-start.sh"   "$BIN/vyline-start.sh"
+install_file "$TMP/vyline-update.sh"  "$BIN/vyline-update.sh"
+install_file "$TMP/vyline-service.sh" /data/adb/service.d/vyline.sh
 if [ -d /data/local/ubuntu/usr/local/bin ]; then
-  cp "$TMP/ubuntu-build-rootfs.sh" /data/local/ubuntu/usr/local/bin/
-  chmod 755 /data/local/ubuntu/usr/local/bin/ubuntu-build-rootfs.sh
+  install_file "$TMP/ubuntu-build-rootfs.sh" /data/local/ubuntu/usr/local/bin/ubuntu-build-rootfs.sh
 fi
 "$BIN/cloudflared" --version || die "cloudflared が実行できません"
 echo "配置完了"
@@ -171,25 +192,8 @@ fi
 
 # ---- 5. watchdog 起動 -----------------------------------------------------
 say "5/5 watchdog とトンネルの起動"
-# 旧版のトンネル監視が動いていたら止める (watchdog が新版で起動し直す)
-if [ -f "$BASE/tunnel.pid" ]; then
-  TP=$(cat "$BASE/tunnel.pid" 2>/dev/null)
-  case "$TP" in
-    ''|*[!0-9]*) ;;
-    *) if kill -0 "$TP" 2>/dev/null; then
-         echo "旧いトンネル監視 (pid $TP) を止めます"
-         kill "$TP" 2>/dev/null
-       fi ;;
-  esac
-fi
-for p in /proc/[0-9]*; do
-  if $BB grep -qa 'cloudflared' "$p/cmdline" 2>/dev/null; then
-    CPID=$(basename "$p")
-    echo "旧い cloudflared (pid $CPID) を止めます"
-    kill "$CPID" 2>/dev/null
-  fi
-done
-sleep 2
+# (旧いトンネル監視と cloudflared は 2/5 の冒頭で停止済み。
+#  watchdog が新版のスクリプトで起動し直す)
 ALREADY=0
 for p in /proc/[0-9]*; do
   if $BB grep -qa 'vyline-service' "$p/cmdline" 2>/dev/null; then ALREADY=1; fi

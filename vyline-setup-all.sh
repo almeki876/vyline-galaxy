@@ -11,11 +11,11 @@
 #   sh /data/data/com.termux/files/home/vyline-setup-all.sh
 #
 # 行うこと:
-#   1. cloudflared と運用スクリプト一式をダウンロードして配置
-#   2. tunnel.conf の作成、cf-token の保存 (未保存なら貼り付けを促す)
-#   3. Vyline 本体を最新イメージへ更新 (vyline-update.sh、失敗時は自動で巻き戻し)
-#   4. watchdog (vyline-service.sh) を起動 — Vyline とトンネルの常駐監視
-#   5. ログの要約を表示
+#   1. tunnel.conf の作成、cf-token の保存 (未保存なら最初に貼り付けを確認しながら受け付ける)
+#   2. cloudflared と運用スクリプト一式をダウンロードして配置
+#   3. 管理外サーバーの検出
+#   4. Vyline 本体を最新イメージへ更新 (vyline-update.sh、失敗時は自動で巻き戻し)
+#   5. watchdog (vyline-service.sh) を起動 — Vyline とトンネルの常駐監視、ログの要約を表示
 #
 # 安全策:
 #   - pidfile 管理外の Vyline が :3000 で動いている場合は、更新に進まず
@@ -42,6 +42,44 @@ die() { echo "中止: $*"; exit 1; }
 [ -x "$CURL" ] || die "Termux の curl が見つかりません: $CURL"
 mkdir -p "$BIN" /data/adb/service.d "$TMP"
 
+# ---- 1. 設定 (トークン入力を一番最初に行う) -------------------------------
+say "1/5 トンネル設定"
+if [ ! -f "$BASE/tunnel.conf" ]; then
+  printf 'CF_ACCOUNT_ID=5a96e9c0fbd1a1438a8873b0efe00bc8\nCF_KV_NAMESPACE_ID=73858960dba14d429ef79f90f695b907\n' > "$BASE/tunnel.conf"
+  echo "tunnel.conf を作成しました"
+fi
+chmod 600 "$BASE/tunnel.conf"
+
+TOKBYTES=0
+[ -f "$BASE/cf-token" ] && TOKBYTES=$($BB wc -c < "$BASE/cf-token" 2>/dev/null || echo 0)
+if [ "${TOKBYTES:-0}" -ge 40 ]; then
+  echo "cf-token は保存済みです ($TOKBYTES バイト)"
+else
+  echo "cf-token が未保存です"
+  while true; do
+    TOKENLINE=""
+    while [ -z "$TOKENLINE" ]; do
+      echo "トークンの値を貼り付けて Enter を押してください (空行は読み飛ばします):"
+      read -r TOKENLINE < /dev/tty || die "入力が読めませんでした"
+    done
+    TLEN=${#TOKENLINE}
+    echo "読み取った長さ: $TLEN 文字"
+    if [ "$TLEN" -lt 40 ]; then
+      echo "短すぎます。もう一度お願いします"
+      continue
+    fi
+    echo "この内容で保存しますか？ [y と Enter で保存 / それ以外でもう一度]"
+    read -r ANSWER < /dev/tty || die "入力が読めませんでした"
+    if [ "$ANSWER" = "y" ]; then
+      printf '%s\n' "$TOKENLINE" > "$BASE/cf-token"
+      echo "cf-token を保存しました"
+      break
+    fi
+    echo "入れ直します"
+  done
+fi
+chmod 600 "$BASE/cf-token"
+
 fetch() {
   # fetch <url> <dest> — Termux ホームに同名ファイルがあれば再利用する
   URL="$1"; DEST="$2"; NAME=$(basename "$DEST")
@@ -54,8 +92,8 @@ fetch() {
   "$CURL" -fL -o "$DEST" "$URL" || die "ダウンロードに失敗しました: $URL"
 }
 
-# ---- 1. ダウンロードと配置 ----------------------------------------------
-say "1/5 バイナリとスクリプトの配置"
+# ---- 2. ダウンロードと配置 ----------------------------------------------
+say "2/5 バイナリとスクリプトの配置"
 fetch "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64" "$TMP/cloudflared"
 fetch "$RAW/vyline-tunnel.sh"  "$TMP/vyline-tunnel.sh"
 fetch "$RAW/vyline-start.sh"   "$TMP/vyline-start.sh"
@@ -76,27 +114,6 @@ if [ -d /data/local/ubuntu/usr/local/bin ]; then
 fi
 "$BIN/cloudflared" --version || die "cloudflared が実行できません"
 echo "配置完了"
-
-# ---- 2. 設定 ------------------------------------------------------------
-say "2/5 トンネル設定"
-if [ ! -f "$BASE/tunnel.conf" ]; then
-  printf 'CF_ACCOUNT_ID=5a96e9c0fbd1a1438a8873b0efe00bc8\nCF_KV_NAMESPACE_ID=73858960dba14d429ef79f90f695b907\n' > "$BASE/tunnel.conf"
-  echo "tunnel.conf を作成しました"
-fi
-chmod 600 "$BASE/tunnel.conf"
-
-TOKBYTES=0
-[ -f "$BASE/cf-token" ] && TOKBYTES=$($BB wc -c < "$BASE/cf-token" 2>/dev/null || echo 0)
-if [ "${TOKBYTES:-0}" -lt 40 ]; then
-  echo "cf-token が未保存です。トークンの値を貼り付けて Enter を押してください:"
-  read -r TOKENLINE < /dev/tty || die "入力が読めませんでした"
-  [ -n "$TOKENLINE" ] || die "空でした。もう一度実行してください"
-  printf '%s\n' "$TOKENLINE" > "$BASE/cf-token"
-  echo "cf-token を保存しました"
-else
-  echo "cf-token は保存済みです ($TOKBYTES バイト)"
-fi
-chmod 600 "$BASE/cf-token"
 
 # ---- 3. 管理外サーバーの検出 --------------------------------------------
 say "3/5 起動中サーバーの確認"

@@ -54,11 +54,21 @@
 // header is stripped. Without the secret, no assertion is issued
 // (self-pairing unavailable; the gate itself is unaffected).
 //
+// Cloudflare Access migration (mainline, 2026-12-26 decision):
+// when ACCESS_TEAM_DOMAIN + ACCESS_AUD are set, a valid Access JWT
+// (Cf-Access-Jwt-Assertion, RS256, verified with jose against the
+// team JWKS) bypasses the password gate and is forwarded to Vyline
+// on the self-pairing path instead of the self-issued assertion.
+// ACCESS_MODE unset/"coexist": Access or legacy gate.
+// ACCESS_MODE "access-only": legacy gate disabled (cutover).
+// Until the owner registers Zero Trust, the env vars stay unset and
+// the legacy gate runs unchanged.
+//
 // Device revocation: /__devices (valid session + trusted device
 // required) lists sessions / trusted devices and revokes them.
 // /__logout revokes the current session (optionally the trust too).
 import * as OTPAuth from "otpauth";
-import { SignJWT, importJWK } from "jose";
+import { SignJWT, importJWK, jwtVerify, createRemoteJWKSet } from "jose";
 
 const COOKIE_NAME = "vyline_gate";
 const TRUST_COOKIE_NAME = "vyline_trust";
@@ -554,6 +564,31 @@ async function gateAssertion(env, trustToken) {
   }
 }
 
+let accessJwksCache = null;
+async function verifyAccessJwt(request, env) {
+  const teamDomain = env.ACCESS_TEAM_DOMAIN?.replace(/\/+$/, "");
+  const aud = env.ACCESS_AUD;
+  if (!teamDomain || !aud) return null;
+  const token = request.headers.get("cf-access-jwt-assertion");
+  if (!token) return null;
+  try {
+    if (!accessJwksCache || accessJwksCache.teamDomain !== teamDomain) {
+      accessJwksCache = {
+        teamDomain,
+        jwks: createRemoteJWKSet(new URL(`${teamDomain}/cdn-cgi/access/certs`)),
+      };
+    }
+    const { payload } = await jwtVerify(token, accessJwksCache.jwks, {
+      algorithms: ["RS256"],
+      issuer: teamDomain,
+      audience: aud,
+    });
+    return payload.email || payload.sub ? { token, payload } : null;
+  } catch {
+    return null;
+  }
+}
+
 async function handleGate(request, env) {
   if (!gateConfigured(env)) return plain(503, "Gate is not configured.");
   const ip = clientIp(request);
@@ -871,9 +906,14 @@ export default {
       return handleLogout(request, env);
     }
 
+    const access = await verifyAccessJwt(request, env);
     const sessionToken = cookieValue(request, COOKIE_NAME);
-    const session = await getSession(env, sessionToken);
+    const session = access ? { record: {}, legacy: false, key: "" }
+      : await getSession(env, sessionToken);
     if (!session) {
+      if (env.ACCESS_MODE === "access-only") {
+        return plain(403, "Forbidden.");
+      }
       if (url.pathname === "/favicon.ico") {
         return new Response(null, { status: 204, headers: SECURITY_HEADERS });
       }
@@ -905,12 +945,20 @@ export default {
     // self-pairing endpoint that consumes it, not to all traffic.
     if (url.pathname === "/api/auth/subdevices/self-pairing" &&
         request.method === "POST") {
-      const trustToken = cookieValue(request, TRUST_COOKIE_NAME);
-      const trust = await getTrust(env, trustToken);
-      if (trust) {
-        const assertion = await gateAssertion(env, trustToken);
-        if (assertion) relayRequest.headers.set(ASSERTION_HEADER, assertion);
+      if (access) {
+        // Mainline: Vyline verifies the Access JWT itself.
+        relayRequest.headers.set("cf-access-jwt-assertion", access.token);
+      } else {
+        const trustToken = cookieValue(request, TRUST_COOKIE_NAME);
+        const trust = await getTrust(env, trustToken);
+        if (trust) {
+          const assertion = await gateAssertion(env, trustToken);
+          if (assertion) relayRequest.headers.set(ASSERTION_HEADER, assertion);
+        }
       }
+    } else {
+      // Least privilege: do not forward Access JWTs to other paths.
+      relayRequest.headers.delete("cf-access-jwt-assertion");
     }
     let resp;
     try {
@@ -923,7 +971,8 @@ export default {
       logEvent(request, "origin_down", "status=530");
       return originDownPage();
     }
-    const rotated = await maybeRotateSession(env, request, sessionToken, session);
+    const rotated = access ? null
+      : await maybeRotateSession(env, request, sessionToken, session);
     if (rotated && resp.status !== 101) {
       const headers = new Headers(resp.headers);
       headers.append("Set-Cookie", rotated);

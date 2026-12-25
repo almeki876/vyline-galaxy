@@ -383,3 +383,61 @@ test("devices page requires session+trust; revocation and logout work", async ()
   assert.equal(resp.status, 303);
   assert.ok(!store.has(`sess:${sha(SESS)}`));
 });
+
+test("Cloudflare Access JWT bypasses legacy gate and is forwarded only to self-pairing", async () => {
+  const { generateKeyPair: genRsa, exportJWK: expJwk, SignJWT: Sign } =
+    await import("jose");
+  const { publicKey, privateKey } = await genRsa("RS256", { extractable: true });
+  const publicJwk = await expJwk(publicKey);
+  publicJwk.kid = "access-test-key";
+  publicJwk.alg = "RS256";
+  const team = "https://example.cloudflareaccess.com";
+  const makeToken = (aud) => new Sign({ email: "owner@example.com" })
+    .setProtectedHeader({ alg: "RS256", kid: "access-test-key" })
+    .setIssuer(team).setAudience(aud).setSubject("user-1")
+    .setIssuedAt().setExpirationTime("1h").sign(privateKey);
+  const token = await makeToken("test-aud");
+  fetchCalls = [];
+  globalThis.fetch = async (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    if (req.url === `${team}/cdn-cgi/access/certs`) {
+      return Response.json({ keys: [publicJwk] });
+    }
+    fetchCalls.push(req);
+    return new Response("origin-ok", { status: 200 });
+  };
+  const { env } = makeEnv({ ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: "test-aud" });
+
+  // No gate session at all: Access alone relays.
+  let resp = await worker.fetch(new Request("https://gate.example/api/line/chats", {
+    headers: { "cf-access-jwt-assertion": token, "CF-Connecting-IP": "203.0.113.1" },
+  }), env);
+  assert.equal(resp.status, 200);
+  assert.equal(fetchCalls[0].headers.get("cf-access-jwt-assertion"), null,
+    "Access JWT must not be forwarded to ordinary paths");
+
+  fetchCalls = [];
+  resp = await worker.fetch(new Request(
+    "https://gate.example/api/auth/subdevices/self-pairing", {
+      method: "POST", body: "{}",
+      headers: { "cf-access-jwt-assertion": token, "CF-Connecting-IP": "203.0.113.1" },
+    }), env);
+  assert.equal(resp.status, 200);
+  assert.equal(fetchCalls[0].headers.get("cf-access-jwt-assertion"), token);
+
+  // Wrong audience: falls back to the legacy gate page in coexist mode.
+  const wrongAud = await makeToken("other-aud");
+  resp = await worker.fetch(new Request("https://gate.example/", {
+    headers: { "cf-access-jwt-assertion": wrongAud, "CF-Connecting-IP": "203.0.113.1" },
+  }), env);
+  assert.match(await resp.text(), /合言葉/);
+
+  // Access-only cutover: no legacy gate page.
+  const { env: accessOnlyEnv } = makeEnv({
+    ACCESS_TEAM_DOMAIN: team, ACCESS_AUD: "test-aud", ACCESS_MODE: "access-only",
+  });
+  resp = await worker.fetch(new Request("https://gate.example/", {
+    headers: { "CF-Connecting-IP": "203.0.113.1" },
+  }), accessOnlyEnv);
+  assert.equal(resp.status, 403);
+});

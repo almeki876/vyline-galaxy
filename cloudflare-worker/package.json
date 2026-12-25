@@ -1,0 +1,16 @@
+{
+  "name": "vyline-gate-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "esbuild worker.src.js --bundle --format=esm --platform=neutral --outfile=worker.js",
+    "test": "node --test worker.test.mjs"
+  },
+  "dependencies": {
+    "jose": "6.3.1",
+    "otpauth": "9.6.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

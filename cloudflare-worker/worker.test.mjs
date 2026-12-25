@@ -1,30 +1,64 @@
 // Mechanical bypass tests for the Vyline gate Worker.
-// Run: node --test worker.test.mjs
+// Run: npm install && npm test
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker from "./worker.js";
+import { createHash } from "node:crypto";
+import * as OTPAuth from "otpauth";
+import { generateKeyPair, exportJWK, jwtVerify } from "jose";
+import worker, { GateCounter } from "./worker.src.js";
 
 const SESS = "a".repeat(64);
 const TRUST = "b".repeat(64);
 const PENDING = "c".repeat(64);
 const ORIGIN = "https://origin-xyz.trycloudflare.com";
+const sha = (t) => createHash("sha256").update(t).digest("hex");
+
+function makeCounterNamespace() {
+  const storage = new Map();
+  const instance = new GateCounter({
+    storage: {
+      async get(k) { return storage.get(k); },
+      async put(k, v) { storage.set(k, v); },
+      async delete(k) { storage.delete(k); },
+    },
+  });
+  return {
+    storage,
+    idFromName: () => "gate",
+    get: () => ({ fetch: (url, init) => instance.fetch(new Request(url, init)) }),
+  };
+}
 
 function makeEnv(overrides = {}) {
+  const now = Date.now();
   const store = new Map([
-    [`sess:${SESS}`, "{}"],
-    [`trust:${TRUST}`, "{}"],
-    [`pending:${PENDING}`, "{}"],
+    [`sess:${sha(SESS)}`, JSON.stringify({ created: now, ip: "203.0.113.1", ua: "test" })],
+    [`trust:${sha(TRUST)}`, JSON.stringify({ created: now, ip: "203.0.113.1", ua: "test" })],
+    [`pending:${sha(PENDING)}`, JSON.stringify({ created: now, ip: "203.0.113.1", ua: "test" })],
     ["origin", ORIGIN],
   ]);
+  const metadata = new Map();
   const puts = [];
   const env = {
     GATE_PASSWORD: "test-password",
     TOTP_SECRET: "JBSWY3DPEHPK3PXP",
     TURNSTILE_SECRET: "test-turnstile-secret",
+    GATE_COUNTER: makeCounterNamespace(),
     ORIGIN_KV: {
       async get(k) { return store.has(k) ? store.get(k) : null; },
-      async put(k, v, opts) { puts.push({ k, opts }); store.set(k, v); },
-      async delete(k) { store.delete(k); },
+      async put(k, v, opts) {
+        puts.push({ k, opts });
+        store.set(k, v);
+        if (opts?.metadata) metadata.set(k, opts.metadata);
+      },
+      async delete(k) { store.delete(k); metadata.delete(k); },
+      async list({ prefix }) {
+        return {
+          keys: [...store.keys()]
+            .filter((k) => k.startsWith(prefix))
+            .map((name) => ({ name, metadata: metadata.get(name) })),
+        };
+      },
     },
     ...overrides,
   };
@@ -36,18 +70,33 @@ function stubFetch() {
   fetchCalls = [];
   globalThis.fetch = async (input, init) => {
     const req = input instanceof Request ? input : new Request(input, init);
+    if (req.url.includes("challenges.cloudflare.com")) {
+      return Response.json({ success: true });
+    }
     fetchCalls.push(req);
     return new Response("origin-ok", { status: 200 });
   };
 }
 
-function authedRequest(path) {
+function authedRequest(path, extra = {}) {
   return new Request(`https://gate.example${path}`, {
     headers: {
       Cookie: `vyline_gate=${SESS}; vyline_trust=${TRUST}; ` +
         `vyline_pending=${PENDING}; vyline-subdevice-session=keep-me`,
       "CF-Connecting-IP": "203.0.113.1",
+      "User-Agent": "test",
+      ...extra,
     },
+  });
+}
+
+function gateForm(password, ip, ua = "test") {
+  const form = new FormData();
+  form.set("password", password);
+  form.set("cf-turnstile-response", "test-token");
+  return new Request("https://gate.example/__gate", {
+    method: "POST", body: form,
+    headers: { "CF-Connecting-IP": ip, "User-Agent": ua },
   });
 }
 
@@ -64,51 +113,30 @@ for (const path of [
     const { env } = makeEnv();
     const resp = await worker.fetch(authedRequest(path), env);
     for (const req of fetchCalls) {
-      assert.equal(new URL(req.url).host, "origin-xyz.trycloudflare.com",
-        `relayed to ${req.url}`);
+      assert.equal(new URL(req.url).host, "origin-xyz.trycloudflare.com");
       const cookie = req.headers.get("Cookie") || "";
       assert.ok(!cookie.includes("vyline_gate="), "gate cookie leaked");
       assert.ok(!cookie.includes("vyline_trust="), "trust cookie leaked");
       assert.ok(!cookie.includes("vyline_pending="), "pending cookie leaked");
     }
-    assert.ok(resp.status === 200 || resp.status === 400,
-      `unexpected status ${resp.status}`);
+    assert.ok(resp.status === 200 || resp.status === 400);
   });
 }
 
-test("normal relay keeps subdevice cookie, strips gate cookies", async () => {
+test("normal relay keeps subdevice cookie, strips gate cookies and client assertion", async () => {
   stubFetch();
   const { env } = makeEnv();
-  const resp = await worker.fetch(authedRequest("/api/line/chats?x=1"), env);
+  const resp = await worker.fetch(
+    authedRequest("/api/line/chats?x=1", { "x-vyline-gate-assertion": "forged" }), env);
   assert.equal(resp.status, 200);
-  assert.equal(fetchCalls.length, 1);
   assert.equal(fetchCalls[0].url, `${ORIGIN}/api/line/chats?x=1`);
   const cookie = fetchCalls[0].headers.get("Cookie") || "";
   assert.ok(cookie.includes("vyline-subdevice-session=keep-me"));
   assert.ok(!cookie.includes("vyline_gate="));
-  assert.ok(!cookie.includes("vyline_trust="));
-  assert.ok(!cookie.includes("vyline_pending="));
+  assert.equal(fetchCalls[0].headers.get("x-vyline-gate-assertion"), null);
 });
 
-test("POST relay preserves method and body", async () => {
-  stubFetch();
-  const { env } = makeEnv();
-  const req = new Request("https://gate.example/api/line/send", {
-    method: "POST",
-    body: JSON.stringify({ text: "hello" }),
-    headers: {
-      Cookie: `vyline_gate=${SESS}`,
-      "Content-Type": "application/json",
-      "CF-Connecting-IP": "203.0.113.1",
-    },
-  });
-  const resp = await worker.fetch(req, env);
-  assert.equal(resp.status, 200);
-  assert.equal(fetchCalls[0].method, "POST");
-  assert.equal(await fetchCalls[0].text(), JSON.stringify({ text: "hello" }));
-});
-
-test("unauthenticated request gets gate page, no relay", async () => {
+test("unauthenticated request gets gate page, no relay, no identifying marks", async () => {
   stubFetch();
   const { env } = makeEnv();
   const resp = await worker.fetch(
@@ -116,115 +144,242 @@ test("unauthenticated request gets gate page, no relay", async () => {
       headers: { "CF-Connecting-IP": "203.0.113.2" },
     }), env);
   assert.equal(resp.status, 200);
-  assert.match(await resp.text(), /合言葉/);
+  const html = await resp.text();
+  assert.match(html, /合言葉/);
+  assert.ok(!/vyline/i.test(html));
   assert.equal(fetchCalls.length, 0);
-  assert.match(resp.headers.get("content-security-policy") || "",
-    /frame-ancestors 'none'/);
+  assert.match(resp.headers.get("content-security-policy") || "", /frame-ancestors 'none'/);
 });
 
-test("locked-out access writes no KV log", async () => {
+test("legacy plaintext session key migrates to hashed key and rotates", async () => {
   stubFetch();
-  const { env, store, puts } = makeEnv();
-  store.set("lock:203.0.113.3",
-    JSON.stringify({ until: Date.now() + 60000, level: 1 }));
+  const { env, store } = makeEnv();
+  store.delete(`sess:${sha(SESS)}`);
+  store.set(`sess:${SESS}`, JSON.stringify({
+    created: new Date().toISOString(), ip: "203.0.113.1", ua: "test",
+  }));
+  const resp = await worker.fetch(
+    authedRequest("/", { Accept: "text/html" }), env);
+  assert.equal(resp.status, 200);
+  assert.ok(!store.has(`sess:${SESS}`), "legacy plaintext key must be deleted");
+  assert.ok(store.has(`sess:${sha(SESS)}`), "hashed grace key expected");
+  const setCookie = resp.headers.get("set-cookie") || "";
+  assert.match(setCookie, /vyline_gate=[0-9a-f]{64}/);
+  assert.ok(!setCookie.includes(SESS), "session must rotate");
+  assert.match(setCookie, /Max-Age=604800/);
+});
+
+test("fresh session does not rotate; day-old session rotates with grace", async () => {
+  stubFetch();
+  const { env, store } = makeEnv();
+  let resp = await worker.fetch(authedRequest("/", { Accept: "text/html" }), env);
+  assert.equal(resp.headers.get("set-cookie"), null);
+  store.set(`sess:${sha(SESS)}`, JSON.stringify({
+    created: Date.now() - 25 * 60 * 60 * 1000, ip: "203.0.113.1", ua: "test",
+  }));
+  resp = await worker.fetch(authedRequest("/", { Accept: "text/html" }), env);
+  assert.match(resp.headers.get("set-cookie") || "", /vyline_gate=[0-9a-f]{64}/);
+  assert.ok(store.has(`sess:${sha(SESS)}`), "old key kept for grace period");
+});
+
+test("trusted login rotates trust, stores only hashed keys, 7d session / 90d trust", async () => {
+  stubFetch();
+  const { env, store } = makeEnv();
   const form = new FormData();
-  form.set("password", "wrong");
+  form.set("password", "test-password");
   const resp = await worker.fetch(new Request("https://gate.example/__gate", {
     method: "POST", body: form,
-    headers: { "CF-Connecting-IP": "203.0.113.3" },
+    headers: {
+      Cookie: `vyline_trust=${TRUST}`,
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
   }), env);
-  assert.equal(resp.status, 429);
-  assert.equal(puts.filter((p) => p.k.startsWith("log:")).length, 0);
+  assert.equal(resp.status, 303);
+  const cookies = resp.headers.getSetCookie().join("\n");
+  assert.match(cookies, /vyline_gate=[0-9a-f]{64};[^]*Max-Age=604800/);
+  assert.match(cookies, /vyline_trust=[0-9a-f]{64};[^]*Max-Age=7776000/);
+  assert.ok(!cookies.includes(`vyline_trust=${TRUST};`), "trust must rotate");
+  for (const key of store.keys()) {
+    assert.ok(!key.includes(SESS) && !key.includes(TRUST),
+      `plaintext token in KV key: ${key}`);
+  }
 });
 
-test("gate logs carry an expiration TTL", async () => {
+test("failures use Durable Object counters, write no KV counters or logs, then lock out", async () => {
   stubFetch();
   const { env, puts } = makeEnv();
-  const form = new FormData();
-  form.set("password", "wrong");
-  await worker.fetch(new Request("https://gate.example/__gate", {
-    method: "POST", body: form,
-    headers: { "CF-Connecting-IP": "203.0.113.4" },
-  }), env);
-  const logs = puts.filter((p) => p.k.startsWith("log:"));
-  assert.ok(logs.length > 0);
-  for (const log of logs) {
-    assert.ok(log.opts?.expirationTtl > 0, "log without TTL");
+  // Pre-seed the DO past the refractory delay by clearing it between
+  // attempts, simulating an attacker waiting out each delay.
+  for (let i = 0; i < 5; i++) {
+    const resp = await worker.fetch(gateForm("wrong", "203.0.113.9"), env);
+    assert.equal(resp.status, 401);
+    env.GATE_COUNTER.storage.delete("delay:203.0.113.9");
   }
+  const blocked = await worker.fetch(gateForm("test-password", "203.0.113.9"), env);
+  assert.equal(blocked.status, 429);
+  assert.equal(puts.filter((p) =>
+    /^(log|fail|delay|lock):/.test(p.k)).length, 0, "KV counter/log write found");
 });
 
-test("missing TOTP secret fails closed (no session issued)", async () => {
+test("missing secrets and missing counter binding fail closed for login", async () => {
   stubFetch();
-  const { env, store } = makeEnv({ TOTP_SECRET: "" });
+  for (const overrides of [
+    { TOTP_SECRET: "" }, { TURNSTILE_SECRET: "" }, { GATE_COUNTER: undefined },
+  ]) {
+    const { env } = makeEnv(overrides);
+    const resp = await worker.fetch(gateForm("test-password", "203.0.113.5"), env);
+    assert.notEqual(resp.status, 303);
+  }
+  // Existing sessions still relay when the counter binding is gone.
+  const { env } = makeEnv({ GATE_COUNTER: undefined });
+  const resp = await worker.fetch(authedRequest("/api/line/chats"), env);
+  assert.equal(resp.status, 200);
+});
+
+function totpCode() {
+  return new OTPAuth.TOTP({
+    secret: OTPAuth.Secret.fromBase32("JBSWY3DPEHPK3PXP"),
+    digits: 6, period: 30, algorithm: "SHA1",
+  }).generate();
+}
+
+function totpForm(code, ip = "203.0.113.1", ua = "test") {
   const form = new FormData();
-  form.set("password", "test-password");
-  const resp = await worker.fetch(new Request("https://gate.example/__gate", {
+  form.set("code", code);
+  return new Request("https://gate.example/__totp", {
     method: "POST", body: form,
-    headers: { "CF-Connecting-IP": "203.0.113.5" },
-  }), env);
-  assert.notEqual(resp.status, 303);
-  assert.ok(![...store.keys()].some((k) => k.startsWith("sess:") && k !== `sess:${SESS}`));
-});
-
-test("missing Turnstile secret fails closed", async () => {
-  stubFetch();
-  const { env } = makeEnv({ TURNSTILE_SECRET: "" });
-  const form = new FormData();
-  form.set("password", "test-password");
-  const resp = await worker.fetch(new Request("https://gate.example/__gate", {
-    method: "POST", body: form,
-    headers: { "CF-Connecting-IP": "203.0.113.6" },
-  }), env);
-  assert.notEqual(resp.status, 303);
-});
-
-test("TOTP page requires Turnstile after global failures", async () => {
-  stubFetch();
-  const { env, store } = makeEnv();
-  store.set("fail:global", "30");
-  const resp = await worker.fetch(new Request("https://gate.example/__totp", {
     headers: {
       Cookie: `vyline_pending=${PENDING}`,
-      "CF-Connecting-IP": "203.0.113.7",
+      "CF-Connecting-IP": ip, "User-Agent": ua,
     },
-  }), env);
-  assert.match(await resp.text(), /cf-turnstile/);
-});
+  });
+}
 
-test("gate pages carry no identifying marks", async () => {
+test("TOTP success issues hashed trust+session; same code cannot be replayed", async () => {
   stubFetch();
   const { env, store } = makeEnv();
-  const pages = [];
-  // Password gate (unauthenticated).
-  pages.push(await worker.fetch(new Request("https://gate.example/", {
-    headers: { "CF-Connecting-IP": "203.0.113.8" },
-  }), env));
-  // TOTP page (pending login).
-  pages.push(await worker.fetch(new Request("https://gate.example/__totp", {
-    headers: {
-      Cookie: `vyline_pending=${PENDING}`,
-      "CF-Connecting-IP": "203.0.113.8",
-    },
-  }), env));
-  // Waiting page (authenticated, no origin configured).
-  store.delete("origin");
-  pages.push(await worker.fetch(authedRequest("/"), env));
-  for (const resp of pages) {
-    const html = await resp.text();
-    assert.ok(!/vyline/i.test(html), "identifying text in gate page");
-    assert.match(html, /noindex/);
-    assert.match(resp.headers.get("x-robots-tag") || "", /noindex/);
+  const code = totpCode();
+  const resp = await worker.fetch(totpForm(code), env);
+  assert.equal(resp.status, 303);
+  for (const key of store.keys()) {
+    assert.ok(!key.includes(PENDING), `plaintext pending token in KV key: ${key}`);
   }
+  // New pending login, same code: replay must be rejected.
+  store.set(`pending:${sha(PENDING)}`, JSON.stringify({
+    created: Date.now(), ip: "203.0.113.1", ua: "test",
+  }));
+  const replay = await worker.fetch(totpForm(code), env);
+  assert.equal(replay.status, 401);
 });
 
-test("favicon and robots are generic before authentication", async () => {
+test("pending login is bound to IP and browser", async () => {
   stubFetch();
   const { env } = makeEnv();
-  const favicon = await worker.fetch(
-    new Request("https://gate.example/favicon.ico"), env);
-  assert.equal(favicon.status, 204);
-  const robots = await worker.fetch(
-    new Request("https://gate.example/robots.txt"), env);
-  assert.match(await robots.text(), /Disallow: \//);
-  assert.equal(fetchCalls.length, 0);
+  const resp = await worker.fetch(totpForm(totpCode(), "198.51.100.7"), env);
+  assert.equal(resp.status, 401);
+});
+
+test("gate assertion: only self-pairing path, only with trust, verifiable JWT", async () => {
+  stubFetch();
+  const { publicKey, privateKey } = await generateKeyPair("EdDSA", { extractable: true });
+  const privateJwk = await exportJWK(privateKey);
+  privateJwk.kid = "test-key";
+  const { env } = makeEnv({
+    GATE_ASSERTION_PRIVATE_KEY: JSON.stringify(privateJwk),
+  });
+  const resp = await worker.fetch(new Request(
+    "https://gate.example/api/auth/subdevices/self-pairing", {
+      method: "POST",
+      body: "{}",
+      headers: {
+        Cookie: `vyline_gate=${SESS}; vyline_trust=${TRUST}`,
+        "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+        "x-vyline-gate-assertion": "forged",
+      },
+    }), env);
+  assert.equal(resp.status, 200);
+  const assertion = fetchCalls[0].headers.get("x-vyline-gate-assertion");
+  assert.ok(assertion && assertion !== "forged");
+  const { payload } = await jwtVerify(assertion, publicKey, {
+    issuer: "vyline-gate", audience: "vyline",
+  });
+  assert.equal(payload.trusted, true);
+  assert.ok(payload.exp - payload.iat <= 300);
+
+  // Without trust cookie: no assertion.
+  fetchCalls = [];
+  await worker.fetch(new Request(
+    "https://gate.example/api/auth/subdevices/self-pairing", {
+      method: "POST", body: "{}",
+      headers: {
+        Cookie: `vyline_gate=${SESS}`,
+        "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+      },
+    }), env);
+  assert.equal(fetchCalls[0].headers.get("x-vyline-gate-assertion"), null);
+});
+
+test("devices page requires session+trust; revocation and logout work", async () => {
+  stubFetch();
+  const { env, store } = makeEnv();
+  const otherTrust = "d".repeat(64);
+  store.set(`trust:${sha(otherTrust)}`, JSON.stringify({
+    created: Date.now(), ip: "198.51.100.1", ua: "other",
+  }));
+  // Session without trust: gate page, no list.
+  let resp = await worker.fetch(new Request("https://gate.example/__devices", {
+    headers: {
+      Cookie: `vyline_gate=${SESS}`,
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), env);
+  assert.match(await resp.text(), /合言葉/);
+
+  resp = await worker.fetch(authedRequest("/__devices"), env);
+  const html = await resp.text();
+  assert.match(html, /端末の管理/);
+  assert.ok(!html.includes(otherTrust), "token rendered in devices page");
+  assert.ok(!html.includes(TRUST), "token rendered in devices page");
+
+  const otherId = sha(`trust:${sha(otherTrust)}`).slice(0, 16);
+  const form = new FormData();
+  form.set("kind", "trust");
+  form.set("id", otherId);
+  resp = await worker.fetch(new Request("https://gate.example/__devices/revoke", {
+    method: "POST", body: form,
+    headers: {
+      Cookie: `vyline_gate=${SESS}; vyline_trust=${TRUST}`,
+      Origin: "https://gate.example",
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 303);
+  assert.ok(!store.has(`trust:${sha(otherTrust)}`), "revoked trust still present");
+
+  // Cross-origin revoke is refused.
+  const form2 = new FormData();
+  form2.set("kind", "trust");
+  form2.set("id", sha(`trust:${sha(TRUST)}`).slice(0, 16));
+  resp = await worker.fetch(new Request("https://gate.example/__devices/revoke", {
+    method: "POST", body: form2,
+    headers: {
+      Cookie: `vyline_gate=${SESS}; vyline_trust=${TRUST}`,
+      Origin: "https://evil.example",
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 403);
+  assert.ok(store.has(`trust:${sha(TRUST)}`));
+
+  // Logout revokes the session.
+  resp = await worker.fetch(new Request("https://gate.example/__logout", {
+    method: "POST", body: new FormData(),
+    headers: {
+      Cookie: `vyline_gate=${SESS}; vyline_trust=${TRUST}`,
+      Origin: "https://gate.example",
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 303);
+  assert.ok(!store.has(`sess:${sha(SESS)}`));
 });

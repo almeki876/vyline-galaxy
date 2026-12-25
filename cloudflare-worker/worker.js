@@ -65,6 +65,7 @@ const SECURITY_HEADERS = {
   "x-content-type-options": "nosniff",
   "referrer-policy": "no-referrer",
   "cache-control": "no-store",
+  "x-robots-tag": "noindex, nofollow",
 };
 
 function randomHex(bytes) {
@@ -121,7 +122,9 @@ function pageShell(title, inner) {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Vyline</title>
+<meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="data:,">
+<title></title>
 <style>
   body { font-family: sans-serif; background: #111; color: #eee;
          display: flex; align-items: center; justify-content: center;
@@ -140,7 +143,6 @@ function pageShell(title, inner) {
 </head>
 <body>
 <form method="POST" action="${title === "gate" ? "/__gate" : "/__totp"}">
-  <h1>Vyline</h1>
   ${inner}
 </form>
 </body>
@@ -196,10 +198,12 @@ function originDownPage() {
 <head>
 <meta charset="utf-8">
 <meta http-equiv="refresh" content="30">
-<title>Vyline</title>
+<meta name="robots" content="noindex, nofollow">
+<link rel="icon" href="data:,">
+<title></title>
 </head>
 <body>
-<p>Vyline: トンネル未接続。このページは30秒ごとに自動で再読み込みされます。</p>
+<p>接続できません。このページは30秒ごとに自動で再読み込みされます。</p>
 </body>
 </html>`;
   return new Response(html, {
@@ -563,6 +567,14 @@ export default {
     }
 
     if (!(await hasKvToken(request, env, COOKIE_NAME, "sess:"))) {
+      // No identifying marks before authentication: blank favicon,
+      // robots disallow, and a generic gate page.
+      if (url.pathname === "/favicon.ico") {
+        return new Response(null, { status: 204, headers: SECURITY_HEADERS });
+      }
+      if (url.pathname === "/robots.txt") {
+        return plain(200, "User-agent: *\nDisallow: /\n");
+      }
       return gatePage({
         error: false,
         needTurnstile: await turnstileRequired(env, request),

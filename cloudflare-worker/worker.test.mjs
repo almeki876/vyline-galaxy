@@ -190,3 +190,41 @@ test("TOTP page requires Turnstile after global failures", async () => {
   }), env);
   assert.match(await resp.text(), /cf-turnstile/);
 });
+
+test("gate pages carry no identifying marks", async () => {
+  stubFetch();
+  const { env, store } = makeEnv();
+  const pages = [];
+  // Password gate (unauthenticated).
+  pages.push(await worker.fetch(new Request("https://gate.example/", {
+    headers: { "CF-Connecting-IP": "203.0.113.8" },
+  }), env));
+  // TOTP page (pending login).
+  pages.push(await worker.fetch(new Request("https://gate.example/__totp", {
+    headers: {
+      Cookie: `vyline_pending=${PENDING}`,
+      "CF-Connecting-IP": "203.0.113.8",
+    },
+  }), env));
+  // Waiting page (authenticated, no origin configured).
+  store.delete("origin");
+  pages.push(await worker.fetch(authedRequest("/"), env));
+  for (const resp of pages) {
+    const html = await resp.text();
+    assert.ok(!/vyline/i.test(html), "identifying text in gate page");
+    assert.match(html, /noindex/);
+    assert.match(resp.headers.get("x-robots-tag") || "", /noindex/);
+  }
+});
+
+test("favicon and robots are generic before authentication", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  const favicon = await worker.fetch(
+    new Request("https://gate.example/favicon.ico"), env);
+  assert.equal(favicon.status, 204);
+  const robots = await worker.fetch(
+    new Request("https://gate.example/robots.txt"), env);
+  assert.match(await robots.text(), /Disallow: \//);
+  assert.equal(fetchCalls.length, 0);
+});

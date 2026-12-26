@@ -441,3 +441,53 @@ test("Cloudflare Access JWT bypasses legacy gate and is forwarded only to self-p
   }), accessOnlyEnv);
   assert.equal(resp.status, 403);
 });
+
+test("forged, quoted, duplicated, or malformed gate cookies never relay", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  const cases = [
+    `vyline_gate=${"d".repeat(64)}`, // well-formed but unknown token
+    `vyline_gate="${SESS}"`, // quoted form must not be unwrapped
+    `vyline_gate=${"d".repeat(64)}; vyline_gate=${SESS}`, // first wins: forged
+    `vyline_gate=${SESS.toUpperCase()}`, // shape check is lowercase hex only
+    `vyline_gate=${SESS}extra`,
+    `vyline_gate=%zz`,
+    `xvyline_gate=${SESS}`,
+  ];
+  for (const cookie of cases) {
+    fetchCalls = [];
+    const resp = await worker.fetch(new Request("https://gate.example/", {
+      headers: { Cookie: cookie, "CF-Connecting-IP": "203.0.113.3" },
+    }), env);
+    assert.match(await resp.text(), /合言葉/, `cookie must not authenticate: ${cookie}`);
+    assert.equal(fetchCalls.length, 0, `no relay for: ${cookie}`);
+  }
+});
+
+test("password check rejects wrong length and near-miss, accepts exact", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  for (const [i, pw] of ["x", "test-passwor", "test-passwordx", "test-passwore", ""].entries()) {
+    const resp = await worker.fetch(gateForm(pw, `203.0.113.${20 + i}`), env);
+    assert.ok(!resp.headers.get("set-cookie")?.includes("vyline_gate=") ||
+      resp.headers.get("set-cookie").includes("Max-Age=0"),
+      `wrong password must not issue a session: ${JSON.stringify(pw)}`);
+  }
+  // Correct password from a trusted device issues a session cookie with
+  // the hardened attributes (serialized by the cookie library).
+  const resp = await worker.fetch(new Request("https://gate.example/__gate", {
+    method: "POST",
+    body: (() => { const f = new FormData(); f.set("password", "test-password"); return f; })(),
+    headers: {
+      Cookie: `vyline_trust=${TRUST}`,
+      "CF-Connecting-IP": "203.0.113.30", "User-Agent": "test",
+    },
+  }), env);
+  const setCookie = resp.headers.get("set-cookie") || "";
+  assert.match(setCookie, /vyline_gate=[0-9a-f]{64}/);
+  assert.match(setCookie, /HttpOnly/);
+  assert.match(setCookie, /Secure/);
+  assert.match(setCookie, /SameSite=Lax/);
+  assert.match(setCookie, /Max-Age=604800/);
+  assert.match(setCookie, /Path=\//);
+});

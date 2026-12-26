@@ -2724,6 +2724,160 @@ async function importJWK(jwk, alg, options) {
   }
 }
 
+// node_modules/cookie/dist/index.js
+var cookieNameRegExp = /^[\u0021-\u003A\u003C\u003E-\u007E]+$/;
+var cookieValueRegExp = /^[\u0021-\u003A\u003C-\u007E]*$/;
+var cookieOctetInvalidRegExp = /[\u0000-\u0020\u007F-\uFFFF",;\\%]/;
+var domainValueRegExp = /^([.]?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)([.][a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$/i;
+var pathValueRegExp = /^[\u0020-\u003A\u003D-\u007E]*$/;
+var NullObject = /* @__PURE__ */ (() => {
+  const C = function() {
+  };
+  C.prototype = /* @__PURE__ */ Object.create(null);
+  return C;
+})();
+function parseCookie(str, options) {
+  const obj = new NullObject();
+  const len = str.length;
+  if (len < 2)
+    return obj;
+  const dec = options?.decode ?? defaultDecode;
+  let index = 0;
+  do {
+    const eqIdx = eqIndex(str, index, len);
+    if (eqIdx === len)
+      break;
+    const endIdx = endIndex(str, index, len);
+    if (eqIdx > endIdx) {
+      index = str.lastIndexOf(";", eqIdx - 1) + 1;
+      continue;
+    }
+    const key = valueSlice(str, index, eqIdx);
+    if (obj[key] === void 0) {
+      obj[key] = dec(valueSlice(str, eqIdx + 1, endIdx));
+    }
+    index = endIdx + 1;
+  } while (index < len);
+  return obj;
+}
+function stringifySetCookie(cookie, options) {
+  const enc = options?.encode ?? defaultEncode;
+  if (!cookieNameRegExp.test(cookie.name)) {
+    throw new TypeError(`cookie name is invalid: ${cookie.name}`);
+  }
+  const value = cookie.value == null ? "" : enc(cookie.value);
+  if (enc !== defaultEncode && !cookieValueRegExp.test(value)) {
+    throw new TypeError(`cookie value is invalid: ${cookie.value}`);
+  }
+  let str = cookie.name + "=" + value;
+  if (cookie.maxAge !== void 0) {
+    if (!Number.isSafeInteger(cookie.maxAge)) {
+      throw new TypeError(`cookie maxAge is invalid: ${cookie.maxAge}`);
+    }
+    str += "; Max-Age=" + cookie.maxAge;
+  }
+  if (cookie.domain) {
+    if (!domainValueRegExp.test(cookie.domain)) {
+      throw new TypeError(`cookie domain is invalid: ${cookie.domain}`);
+    }
+    str += "; Domain=" + cookie.domain;
+  }
+  if (cookie.path) {
+    if (!pathValueRegExp.test(cookie.path)) {
+      throw new TypeError(`cookie path is invalid: ${cookie.path}`);
+    }
+    str += "; Path=" + cookie.path;
+  }
+  if (cookie.expires) {
+    const year = cookie.expires.getUTCFullYear();
+    if (!(year >= 1601 && year <= 9999)) {
+      throw new TypeError(`cookie expires is invalid: ${cookie.expires}`);
+    }
+    str += "; Expires=" + cookie.expires.toUTCString();
+  }
+  if (cookie.httpOnly) {
+    str += "; HttpOnly";
+  }
+  if (cookie.secure) {
+    str += "; Secure";
+  }
+  if (cookie.partitioned) {
+    str += "; Partitioned";
+  }
+  if (cookie.priority) {
+    const priority = typeof cookie.priority === "string" ? cookie.priority.toLowerCase() : void 0;
+    switch (priority) {
+      case "low":
+        str += "; Priority=Low";
+        break;
+      case "medium":
+        str += "; Priority=Medium";
+        break;
+      case "high":
+        str += "; Priority=High";
+        break;
+      default:
+        throw new TypeError(`cookie priority is invalid: ${cookie.priority}`);
+    }
+  }
+  if (cookie.sameSite) {
+    const sameSite = typeof cookie.sameSite === "string" ? cookie.sameSite.toLowerCase() : cookie.sameSite;
+    switch (sameSite) {
+      case true:
+      case "strict":
+        str += "; SameSite=Strict";
+        break;
+      case "lax":
+        str += "; SameSite=Lax";
+        break;
+      case "none":
+        str += "; SameSite=None";
+        break;
+      default:
+        throw new TypeError(`cookie sameSite is invalid: ${cookie.sameSite}`);
+    }
+  }
+  return str;
+}
+function endIndex(str, min, len) {
+  const index = str.indexOf(";", min);
+  return index === -1 ? len : index;
+}
+function eqIndex(str, min, len) {
+  const index = str.indexOf("=", min);
+  return index === -1 ? len : index;
+}
+function valueSlice(str, min, max) {
+  if (min === max)
+    return "";
+  let start = min;
+  let end = max;
+  do {
+    const code = str.charCodeAt(start);
+    if (code !== 32 && code !== 9)
+      break;
+  } while (++start < end);
+  while (end > start) {
+    const code = str.charCodeAt(end - 1);
+    if (code !== 32 && code !== 9)
+      break;
+    end--;
+  }
+  return str.slice(start, end);
+}
+function defaultDecode(str) {
+  if (str.indexOf("%") === -1)
+    return str;
+  try {
+    return decodeURIComponent(str);
+  } catch (e) {
+    return str;
+  }
+}
+function defaultEncode(str) {
+  return cookieOctetInvalidRegExp.test(str) ? encodeURIComponent(str) : str;
+}
+
 // worker.src.js
 var COOKIE_NAME = "vyline_gate";
 var TRUST_COOKIE_NAME = "vyline_trust";
@@ -2763,12 +2917,18 @@ async function sha256Hex(text) {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
-function timingSafeEqual2(a, b) {
+async function timingSafeEqual2(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ab.length !== bb.length) return false;
+  const [ah, bh] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b))
+  ]);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(ah, bh);
+  }
+  const ab = new Uint8Array(ah);
+  const bb = new Uint8Array(bh);
   let diff = 0;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
@@ -2780,9 +2940,14 @@ function clientIp(request) {
   return request.headers.get("CF-Connecting-IP") || "unknown";
 }
 function cookieValue(request, name) {
-  const cookie = request.headers.get("Cookie") || "";
-  const match = cookie.match(new RegExp(`(?:^|;\\s*)${name}=([0-9a-f]{64})`));
-  return match ? match[1] : null;
+  let parsed;
+  try {
+    parsed = parseCookie(request.headers.get("Cookie") || "");
+  } catch {
+    return null;
+  }
+  const value = parsed[name];
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
 }
 function logEvent(request, event, detail) {
   console.log(JSON.stringify({
@@ -3089,10 +3254,26 @@ function getPending(env, token) {
   return getToken(env, "pending:", token, () => PENDING_TTL_SECONDS);
 }
 function cookieHeader(name, token, ttlSeconds) {
-  return `${name}=${token}; HttpOnly; Secure; SameSite=Lax; Max-Age=${ttlSeconds}; Path=/`;
+  return stringifySetCookie({
+    name,
+    value: token,
+    httpOnly: true,
+    secure: true,
+    sameSite: "lax",
+    maxAge: ttlSeconds,
+    path: "/"
+  });
 }
 function clearCookieHeader(name) {
-  return `${name}=; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Path=/`;
+  return stringifySetCookie({
+    name,
+    value: "",
+    httpOnly: true,
+    secure: true,
+    sameSite: "lax",
+    maxAge: 0,
+    path: "/"
+  });
 }
 function newRecord(request) {
   return {
@@ -3180,7 +3361,7 @@ async function handleGate(request, env) {
     }
   }
   const password = form.get("password") || "";
-  if (!timingSafeEqual2(password, env.GATE_PASSWORD)) {
+  if (!await timingSafeEqual2(password, env.GATE_PASSWORD)) {
     const failure = await counterCall(env, { action: "failure", ip });
     logEvent(request, "gate_failure", `count=${failure?.count}`);
     if (failure?.lockoutLevel) {

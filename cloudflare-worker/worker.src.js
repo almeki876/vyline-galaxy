@@ -69,6 +69,7 @@
 // /__logout revokes the current session (optionally the trust too).
 import * as OTPAuth from "otpauth";
 import { SignJWT, importJWK, jwtVerify, createRemoteJWKSet } from "jose";
+import { parseCookie, stringifySetCookie } from "cookie";
 
 const COOKIE_NAME = "vyline_gate";
 const TRUST_COOKIE_NAME = "vyline_trust";
@@ -116,12 +117,23 @@ async function sha256Hex(text) {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-function timingSafeEqual(a, b) {
+// Compare secrets without leaking length or content through timing:
+// hash both sides to a fixed size, then use the platform constant-time
+// comparison (Cloudflare Workers crypto.subtle.timingSafeEqual).
+// The XOR loop is only a fallback for runtimes without that extension
+// (local Node tests); it still runs over fixed-size hashes.
+async function timingSafeEqual(a, b) {
   if (typeof a !== "string" || typeof b !== "string") return false;
   const enc = new TextEncoder();
-  const ab = enc.encode(a);
-  const bb = enc.encode(b);
-  if (ab.length !== bb.length) return false;
+  const [ah, bh] = await Promise.all([
+    crypto.subtle.digest("SHA-256", enc.encode(a)),
+    crypto.subtle.digest("SHA-256", enc.encode(b)),
+  ]);
+  if (typeof crypto.subtle.timingSafeEqual === "function") {
+    return crypto.subtle.timingSafeEqual(ah, bh);
+  }
+  const ab = new Uint8Array(ah);
+  const bb = new Uint8Array(bh);
   let diff = 0;
   for (let i = 0; i < ab.length; i++) diff |= ab[i] ^ bb[i];
   return diff === 0;
@@ -136,9 +148,17 @@ function clientIp(request) {
 }
 
 function cookieValue(request, name) {
-  const cookie = request.headers.get("Cookie") || "";
-  const match = cookie.match(new RegExp(`(?:^|;\\s*)${name}=([0-9a-f]{64})`));
-  return match ? match[1] : null;
+  // Parse with the cookie library (jshttp/cookie), then keep the strict
+  // token shape check: only a bare 64-char lowercase hex token counts.
+  // Quoted, duplicated-with-junk, or malformed values fail closed.
+  let parsed;
+  try {
+    parsed = parseCookie(request.headers.get("Cookie") || "");
+  } catch {
+    return null;
+  }
+  const value = parsed[name];
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value) ? value : null;
 }
 
 function logEvent(request, event, detail) {
@@ -494,12 +514,17 @@ function getPending(env, token) {
 }
 
 function cookieHeader(name, token, ttlSeconds) {
-  return `${name}=${token}; HttpOnly; Secure; SameSite=Lax; ` +
-    `Max-Age=${ttlSeconds}; Path=/`;
+  return stringifySetCookie({
+    name, value: token, httpOnly: true, secure: true,
+    sameSite: "lax", maxAge: ttlSeconds, path: "/",
+  });
 }
 
 function clearCookieHeader(name) {
-  return `${name}=; HttpOnly; Secure; SameSite=Lax; Max-Age=0; Path=/`;
+  return stringifySetCookie({
+    name, value: "", httpOnly: true, secure: true,
+    sameSite: "lax", maxAge: 0, path: "/",
+  });
 }
 
 function newRecord(request) {
@@ -607,7 +632,7 @@ async function handleGate(request, env) {
   }
 
   const password = form.get("password") || "";
-  if (!timingSafeEqual(password, env.GATE_PASSWORD)) {
+  if (!(await timingSafeEqual(password, env.GATE_PASSWORD))) {
     const failure = await counterCall(env, { action: "failure", ip });
     logEvent(request, "gate_failure", `count=${failure?.count}`);
     if (failure?.lockoutLevel) {

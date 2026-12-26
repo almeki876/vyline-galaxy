@@ -1,0 +1,31 @@
+version: 2
+updates:
+  # Entrance Worker dependencies (jose, otpauth, cookie, esbuild).
+  # Security updates are raised by GitHub separately and take priority;
+  # they must be enabled in repo Settings > Code security.
+  - package-ecosystem: "npm"
+    directory: "/cloudflare-worker"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "03:00"
+      timezone: "Asia/Tokyo"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "deps(worker)"
+    labels: ["dependencies", "worker"]
+    groups:
+      worker-patch-minor:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "03:30"
+      timezone: "Asia/Tokyo"
+    open-pull-requests-limit: 3
+    commit-message:
+      prefix: "deps(actions)"
+    labels: ["dependencies", "ci"]

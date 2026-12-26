@@ -1,0 +1,112 @@
+name: worker-deploy
+
+# The Worker is NOT deployed by pushing. After a dependency update (or
+# any worker change) lands on main, this workflow re-runs the bypass
+# tests and deploys. It needs two repo secrets, set once by the owner:
+#   CLOUDFLARE_API_TOKEN  (Workers Scripts Edit for this account)
+#   CLOUDFLARE_ACCOUNT_ID
+# Without them it fails loudly and opens/updates an alert issue instead
+# of silently leaving the old Worker running.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "cloudflare-worker/**"
+      - ".github/workflows/worker-deploy.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: worker-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloudflare-worker/package-lock.json
+      - name: Build and mechanical bypass tests (gate before deploy)
+        working-directory: cloudflare-worker
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          git diff --exit-code -- worker.js
+          npm test
+      - name: Deploy to Cloudflare (secrets and bindings preserved)
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -z "$CF_TOKEN" ] || [ -z "$CF_ACCOUNT" ]; then
+            echo "::error::CLOUDFLARE_API_TOKEN / CLOUDFLARE_ACCOUNT_ID secrets are not set; Worker was NOT deployed."
+            existing=$(gh issue list --search "Workerデプロイ待ち in:title" --state open --json number --jq '.[0].number // empty')
+            body="cloudflare-worker が main に入りましたが、CLOUDFLARE_API_TOKEN と CLOUDFLARE_ACCOUNT_ID の repo secret が未設定のため入口Workerへデプロイできていません。設定後、worker-deploy workflow を手動実行してください。設定までは現行Workerがそのまま動きます。"
+            if [ -n "$existing" ]; then
+              gh issue comment "$existing" --body "$body"
+            else
+              gh issue create --title "Workerデプロイ待ち: Cloudflare secret未設定" --body "$body"
+            fi
+            exit 1
+          fi
+          python3 - <<'PY'
+          import json, os, sys, urllib.request, uuid
+
+          account = os.environ["CF_ACCOUNT"]
+          token = os.environ["CF_TOKEN"]
+          script = open("cloudflare-worker/worker.js", "rb").read()
+          metadata = {
+              "main_module": "worker.js",
+              "compatibility_date": "2024-09-23",
+              "keep_bindings": ["secret_text"],
+              "bindings": [
+                  {"type": "kv_namespace", "name": "ORIGIN_KV",
+                   "namespace_id": "73858960dba14d429ef79f90f695b907"},
+                  {"type": "durable_object_namespace", "name": "GATE_COUNTER",
+                   "class_name": "GateCounter"},
+              ],
+              "migrations": {"old_tag": "v1", "new_tag": "v1"},
+              "observability": {"enabled": True, "logs": {
+                  "enabled": True, "persist": True, "invocation_logs": True}},
+          }
+          boundary = "----cfupload" + uuid.uuid4().hex
+          body = b"".join([
+              f"--{boundary}\r\n".encode(),
+              b'Content-Disposition: form-data; name="metadata"\r\n',
+              b"Content-Type: application/json\r\n\r\n",
+              json.dumps(metadata).encode() + b"\r\n",
+              f"--{boundary}\r\n".encode(),
+              b'Content-Disposition: form-data; name="worker.js"; filename="worker.js"\r\n',
+              b"Content-Type: application/javascript+module\r\n\r\n",
+              script + b"\r\n",
+              f"--{boundary}--\r\n".encode(),
+          ])
+          req = urllib.request.Request(
+              f"https://api.cloudflare.com/client/v4/accounts/{account}/workers/scripts/vyline",
+              data=body, method="PUT")
+          req.add_header("Authorization", f"Bearer {token}")
+          req.add_header("Content-Type", f"multipart/form-data; boundary={boundary}")
+          try:
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  result = json.loads(resp.read())
+          except urllib.error.HTTPError as e:
+              print("deploy failed", e.code, e.read().decode()[:1000]); sys.exit(1)
+          print("success:", result.get("success"), "errors:", result.get("errors"))
+          sys.exit(0 if result.get("success") else 1)
+          PY
+      - name: Entrance smoke check (no credentials entered)
+        run: |
+          code=$(curl -s -o /tmp/gate.html -w "%{http_code}" https://vyline.slimy-avatar935.workers.dev/)
+          echo "entrance HTTP $code"
+          test "$code" = "200"
+          grep -q "合言葉" /tmp/gate.html
+          if grep -qi "vyline" /tmp/gate.html; then echo "identifying mark leaked"; exit 1; fi

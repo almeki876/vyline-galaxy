@@ -108,10 +108,30 @@ function gateForm(password, ip, ua = "test") {
 for (const path of [
   "//evil.example/steal",
   "///evil.example/steal",
+  "////evil.example/steal",
   "/\\/evil.example/steal",
+  "/\\evil.example/steal",
+  "/\\\\evil.example/steal",
   "/%2f%2fevil.example/steal",
+  "/%2Fevil.example/steal",
   "/%5cevil.example/steal",
+  "/%5C%5Cevil.example/steal",
+  "/%5c/evil.example/steal",
+  "/%2f\\evil.example/steal",
+  "/\\%2fevil.example/steal",
+  "/%252f%252fevil.example/steal",
+  "/%255cevil.example/steal",
   "/https://evil.example/steal",
+  "/https%3a%2f%2fevil.example/steal",
+  "/..//evil.example/steal",
+  "/....//evil.example/steal",
+  "/%2e%2e//evil.example/steal",
+  "/%09/evil.example/steal",
+  "/%0a/evil.example/steal",
+  "/%20/evil.example/steal",
+  "/evil.example/steal",
+  "/x?next=//evil.example/steal",
+  "/x?next=https://evil.example/steal",
 ]) {
   test(`relay never leaves origin host: ${path}`, async () => {
     stubFetch();
@@ -123,10 +143,43 @@ for (const path of [
       assert.ok(!cookie.includes("vyline_gate="), "gate cookie leaked");
       assert.ok(!cookie.includes("vyline_trust="), "trust cookie leaked");
       assert.ok(!cookie.includes("vyline_pending="), "pending cookie leaked");
+      // The token values themselves must not ride along under any name.
+      assert.ok(!cookie.includes(SESS), "session token leaked");
+      assert.ok(!cookie.includes(TRUST), "trust token leaked");
+      assert.ok(!cookie.includes(PENDING), "pending token leaked");
     }
     assert.ok(resp.status === 200 || resp.status === 400);
+    if (resp.status === 400) {
+      assert.equal(fetchCalls.length, 0, "rejected path must not fetch at all");
+    }
   });
 }
+
+test("host-confusion headers and POST crafted path never leave origin host", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  for (const extra of [
+    { Host: "evil.example" },
+    { "X-Forwarded-Host": "evil.example" },
+    { "X-Original-URL": "//evil.example/steal" },
+  ]) {
+    fetchCalls = [];
+    const resp = await worker.fetch(authedRequest("/api/line/chats", extra), env);
+    assert.equal(resp.status, 200);
+    assert.equal(fetchCalls.length, 1);
+    assert.equal(new URL(fetchCalls[0].url).host, "origin-xyz.trycloudflare.com");
+  }
+  fetchCalls = [];
+  const resp = await worker.fetch(new Request("https://gate.example//evil.example/steal", {
+    method: "POST", body: "{}",
+    headers: {
+      Cookie: `vyline_gate=${SESS}; vyline_trust=${TRUST}; vyline_pending=${PENDING}`,
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 400);
+  assert.equal(fetchCalls.length, 0);
+});
 
 test("normal relay keeps subdevice cookie, strips gate cookies and client assertion", async () => {
   stubFetch();
@@ -172,6 +225,86 @@ test("legacy plaintext session key migrates to hashed key and rotates", async ()
   assert.match(setCookie, /vyline_gate=[0-9a-f]{64}/);
   assert.ok(!setCookie.includes(SESS), "session must rotate");
   assert.match(setCookie, /Max-Age=604800/);
+});
+
+test("legacy session continues: old token works in grace, rotated token works", async () => {
+  stubFetch();
+  const { env, store } = makeEnv();
+  store.delete(`sess:${sha(SESS)}`);
+  store.set(`sess:${SESS}`, JSON.stringify({
+    created: new Date().toISOString(), ip: "203.0.113.1", ua: "test",
+  }));
+  // First use migrates and rotates; the request itself is relayed,
+  // not bounced to the gate page (no forced logout).
+  let resp = await worker.fetch(authedRequest("/", { Accept: "text/html" }), env);
+  assert.equal(resp.status, 200);
+  assert.equal(await resp.text(), "origin-ok");
+  const rotated = (resp.headers.get("set-cookie") || "")
+    .match(/vyline_gate=([0-9a-f]{64})/)[1];
+  assert.notEqual(rotated, SESS);
+  // Old token still accepted during the grace window.
+  fetchCalls = [];
+  resp = await worker.fetch(authedRequest("/api/line/chats"), env);
+  assert.equal(resp.status, 200);
+  assert.equal(fetchCalls.length, 1);
+  // Rotated token accepted too.
+  fetchCalls = [];
+  resp = await worker.fetch(new Request("https://gate.example/api/line/chats", {
+    headers: {
+      Cookie: `vyline_gate=${rotated}; vyline_trust=${TRUST}`,
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 200);
+  assert.equal(fetchCalls.length, 1);
+});
+
+test("legacy trust and pending keys continue without forced re-enrollment", async () => {
+  stubFetch();
+  // Legacy trust: password login from the trusted device succeeds
+  // (no TOTP step), trust migrates and rotates, no plaintext key left.
+  const { env, store } = makeEnv();
+  store.delete(`trust:${sha(TRUST)}`);
+  store.set(`trust:${TRUST}`, JSON.stringify({
+    created: new Date().toISOString(), ip: "203.0.113.1", ua: "test",
+  }));
+  const form = new FormData();
+  form.set("password", "test-password");
+  let resp = await worker.fetch(new Request("https://gate.example/__gate", {
+    method: "POST", body: form,
+    headers: {
+      Cookie: `vyline_trust=${TRUST}`,
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 303);
+  const cookies = resp.headers.getSetCookie().join("\n");
+  assert.match(cookies, /vyline_gate=[0-9a-f]{64}/);
+  assert.ok(!cookies.includes(`vyline_trust=${TRUST};`), "trust must rotate");
+  assert.ok(!store.has(`trust:${TRUST}`), "legacy trust key must be deleted");
+  for (const key of store.keys()) {
+    assert.ok(!key.includes(TRUST), `plaintext trust token in KV key: ${key}`);
+  }
+
+  // Legacy pending: the TOTP page is reachable and the key migrates.
+  const pendingEnv = makeEnv();
+  pendingEnv.store.delete(`pending:${sha(PENDING)}`);
+  pendingEnv.store.set(`pending:${PENDING}`, JSON.stringify({
+    created: Date.now(), ip: "203.0.113.1", ua: "test",
+  }));
+  fetchCalls = [];
+  resp = await worker.fetch(new Request("https://gate.example/__totp", {
+    headers: {
+      Cookie: `vyline_pending=${PENDING}`,
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), pendingEnv.env);
+  assert.equal(resp.status, 200);
+  assert.ok(!pendingEnv.store.has(`pending:${PENDING}`),
+    "legacy pending key must be deleted");
+  assert.ok(pendingEnv.store.has(`pending:${sha(PENDING)}`),
+    "hashed pending key expected");
+  assert.equal(fetchCalls.length, 0);
 });
 
 test("fresh session does not rotate; day-old session rotates with grace", async () => {

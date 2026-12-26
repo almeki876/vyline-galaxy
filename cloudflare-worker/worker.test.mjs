@@ -52,11 +52,16 @@ function makeEnv(overrides = {}) {
         if (opts?.metadata) metadata.set(k, opts.metadata);
       },
       async delete(k) { store.delete(k); metadata.delete(k); },
-      async list({ prefix }) {
+      async list({ prefix, limit = 1000, cursor }) {
+        // Mirror KV pagination: at most `limit` keys, then a cursor.
+        const names = [...store.keys()].filter((k) => k.startsWith(prefix)).sort();
+        const start = cursor ? Number(cursor) : 0;
+        const page = names.slice(start, start + limit);
+        const complete = start + limit >= names.length;
         return {
-          keys: [...store.keys()]
-            .filter((k) => k.startsWith(prefix))
-            .map((name) => ({ name, metadata: metadata.get(name) })),
+          keys: page.map((name) => ({ name, metadata: metadata.get(name) })),
+          list_complete: complete,
+          cursor: complete ? undefined : String(start + limit),
         };
       },
     },
@@ -490,4 +495,59 @@ test("password check rejects wrong length and near-miss, accepts exact", async (
   assert.match(setCookie, /SameSite=Lax/);
   assert.match(setCookie, /Max-Age=604800/);
   assert.match(setCookie, /Path=\//);
+});
+
+test("malformed form, counter failure, and Turnstile outage fail closed, not 500", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  // Non-form body to the gate endpoint: must be a clean rejection.
+  let resp = await worker.fetch(new Request("https://gate.example/__gate", {
+    method: "POST", body: "not-a-form",
+    headers: { "content-type": "text/plain", "CF-Connecting-IP": "203.0.113.40" },
+  }), env);
+  assert.equal(resp.status, 400);
+  assert.ok(!/vyline/i.test(await resp.text()));
+
+  // Durable Object stub throwing: login must fail closed with 503.
+  const brokenCounter = makeEnv({
+    GATE_COUNTER: {
+      idFromName: () => "gate",
+      get: () => ({ fetch: async () => { throw new Error("DO down"); } }),
+    },
+  }).env;
+  resp = await worker.fetch(gateForm("test-password", "203.0.113.41"), brokenCounter);
+  assert.equal(resp.status, 503);
+  assert.ok(!resp.headers.get("set-cookie")?.includes("vyline_gate="));
+
+  // Turnstile verification endpoint unreachable: reject, never throw,
+  // and never evaluate the password into a session.
+  const turnstileEnv = makeEnv({
+    GATE_COUNTER: {
+      idFromName: () => "gate",
+      get: () => ({
+        fetch: async () => Response.json({
+          ok: true, blocked: false, turnstileRequired: true,
+        }),
+      }),
+    },
+  }).env;
+  globalThis.fetch = async () => { throw new Error("network down"); };
+  resp = await worker.fetch(gateForm("test-password", "203.0.113.42"), turnstileEnv);
+  assert.equal(resp.status, 401);
+  assert.ok(!resp.headers.get("set-cookie")?.includes("vyline_gate="));
+});
+
+test("devices page lists and can revoke beyond the first 100 KV keys", async () => {
+  stubFetch();
+  const { env, store } = makeEnv();
+  for (let i = 0; i < 105; i++) {
+    store.set(`sess:${sha(`extra-${i}`)}`,
+      JSON.stringify({ created: Date.now() - i, ip: "203.0.113.1", ua: "test" }));
+  }
+  const resp = await worker.fetch(authedRequest("/__devices"), env);
+  assert.equal(resp.status, 200);
+  const html = await resp.text();
+  const rows = html.match(/action="\/__devices\/revoke"/g) || [];
+  // 106 sessions (own + 105) + 1 trust entry.
+  assert.equal(rows.length, 107);
 });

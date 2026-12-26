@@ -54,15 +54,12 @@
 // header is stripped. Without the secret, no assertion is issued
 // (self-pairing unavailable; the gate itself is unaffected).
 //
-// Cloudflare Access migration (mainline, 2026-12-26 decision):
-// when ACCESS_TEAM_DOMAIN + ACCESS_AUD are set, a valid Access JWT
-// (Cf-Access-Jwt-Assertion, RS256, verified with jose against the
-// team JWKS) bypasses the password gate and is forwarded to Vyline
-// on the self-pairing path instead of the self-issued assertion.
-// ACCESS_MODE unset/"coexist": Access or legacy gate.
-// ACCESS_MODE "access-only": legacy gate disabled (cutover).
-// Until the owner registers Zero Trust, the env vars stay unset and
-// the legacy gate runs unchanged.
+// Cloudflare Access support (DORMANT: migration cancelled by the
+// owner on 2026-12-26; do not enable or re-register Zero Trust
+// without a fresh owner order). The code path below only activates
+// if ACCESS_TEAM_DOMAIN + ACCESS_AUD are set, which they must not
+// be: the password gate + TOTP above is the entrance. Kept so the
+// option can be revisited by explicit decision, not by drift.
 //
 // Device revocation: /__devices (valid session + trusted device
 // required) lists sessions / trusted devices and revokes them.
@@ -374,13 +371,29 @@ export class GateCounter {
 
 async function counterCall(env, body) {
   if (!env.GATE_COUNTER) return null;
-  const stub = env.GATE_COUNTER.get(env.GATE_COUNTER.idFromName("gate"));
-  const resp = await stub.fetch("https://gate-counter.internal/", {
-    method: "POST",
-    body: JSON.stringify(body),
-  });
-  if (!resp.ok) return null;
-  return resp.json();
+  try {
+    const stub = env.GATE_COUNTER.get(env.GATE_COUNTER.idFromName("gate"));
+    const resp = await stub.fetch("https://gate-counter.internal/", {
+      method: "POST",
+      body: JSON.stringify(body),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    // Counter outage must fail closed (callers turn null into 503 /
+    // rejection), never bubble up as an unhandled 500.
+    return null;
+  }
+}
+
+// Parses a form body, returning null for malformed submissions
+// (wrong content type, truncated multipart) instead of throwing.
+async function readForm(request) {
+  try {
+    return await request.formData();
+  } catch {
+    return null;
+  }
 }
 
 function gateConfigured(env) {
@@ -391,19 +404,23 @@ function gateConfigured(env) {
 async function verifyTurnstile(env, request, token) {
   if (!env.TURNSTILE_SECRET) return false;
   if (!token) return false;
-  const res = await fetch(
-    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-    {
-      method: "POST",
-      body: new URLSearchParams({
-        secret: env.TURNSTILE_SECRET,
-        response: token,
-        remoteip: clientIp(request),
-      }),
-    },
-  );
-  const outcome = await res.json();
-  return outcome.success === true;
+  try {
+    const res = await fetch(
+      "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+      {
+        method: "POST",
+        body: new URLSearchParams({
+          secret: env.TURNSTILE_SECRET,
+          response: token,
+          remoteip: clientIp(request),
+        }),
+      },
+    );
+    const outcome = await res.json();
+    return outcome.success === true;
+  } catch {
+    return false; // verification outage fails closed
+  }
 }
 
 // Returns the matched TOTP time counter, or null (OTPAuth library).
@@ -621,7 +638,8 @@ async function handleGate(request, env) {
   if (!check) return plain(503, "Gate is not configured.");
   if (check.blocked) return plain(429, "Too many attempts. Try again later.");
 
-  const form = await request.formData();
+  const form = await readForm(request);
+  if (!form) return plain(400, "Bad request.");
   if (check.turnstileRequired) {
     const token = form.get("cf-turnstile-response") || "";
     if (!(await verifyTurnstile(env, request, token))) {
@@ -685,7 +703,8 @@ async function handleTotp(request, env) {
   if (!check) return plain(503, "Gate is not configured.");
   if (check.blocked) return plain(429, "Too many attempts. Try again later.");
 
-  const form = await request.formData();
+  const form = await readForm(request);
+  if (!form) return plain(400, "Bad request.");
   if (check.turnstileRequired) {
     const token = form.get("cf-turnstile-response") || "";
     if (!(await verifyTurnstile(env, request, token))) {
@@ -744,17 +763,23 @@ async function deviceIdForKey(key) {
 }
 
 async function listDevices(env, prefix) {
-  const listed = await env.ORIGIN_KV.list({ prefix, limit: 100 });
+  // Page through every key: revocation must not silently stop at
+  // the first 100 sessions/trust entries.
   const devices = [];
-  for (const entry of listed.keys) {
-    devices.push({
-      key: entry.name,
-      id: await deviceIdForKey(entry.name),
-      created: entry.metadata?.created || 0,
-      ip: entry.metadata?.ip || "",
-      ua: entry.metadata?.ua || "",
-    });
-  }
+  let cursor;
+  do {
+    const listed = await env.ORIGIN_KV.list({ prefix, limit: 100, cursor });
+    for (const entry of listed.keys) {
+      devices.push({
+        key: entry.name,
+        id: await deviceIdForKey(entry.name),
+        created: entry.metadata?.created || 0,
+        ip: entry.metadata?.ip || "",
+        ua: entry.metadata?.ua || "",
+      });
+    }
+    cursor = listed.list_complete ? undefined : listed.cursor;
+  } while (cursor);
   devices.sort((a, b) => b.created - a.created);
   return devices;
 }
@@ -826,7 +851,8 @@ async function handleRevoke(request, env) {
   const auth = await requireSessionAndTrust(request, env);
   if (!auth) return gatePage({ error: false, needTurnstile: false });
   if (!sameOriginPost(request)) return plain(403, "Forbidden.");
-  const form = await request.formData();
+  const form = await readForm(request);
+  if (!form) return plain(400, "Bad request.");
   const kind = form.get("kind");
   const id = form.get("id");
   if (kind !== "sess" && kind !== "trust") return plain(400, "Bad request.");

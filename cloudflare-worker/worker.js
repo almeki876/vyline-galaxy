@@ -3136,13 +3136,24 @@ var GateCounter = class {
 };
 async function counterCall(env, body) {
   if (!env.GATE_COUNTER) return null;
-  const stub = env.GATE_COUNTER.get(env.GATE_COUNTER.idFromName("gate"));
-  const resp = await stub.fetch("https://gate-counter.internal/", {
-    method: "POST",
-    body: JSON.stringify(body)
-  });
-  if (!resp.ok) return null;
-  return resp.json();
+  try {
+    const stub = env.GATE_COUNTER.get(env.GATE_COUNTER.idFromName("gate"));
+    const resp = await stub.fetch("https://gate-counter.internal/", {
+      method: "POST",
+      body: JSON.stringify(body)
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+async function readForm(request) {
+  try {
+    return await request.formData();
+  } catch {
+    return null;
+  }
 }
 function gateConfigured(env) {
   return !!(env.GATE_PASSWORD && env.TOTP_SECRET && env.TURNSTILE_SECRET);
@@ -3150,19 +3161,23 @@ function gateConfigured(env) {
 async function verifyTurnstile(env, request, token) {
   if (!env.TURNSTILE_SECRET) return false;
   if (!token) return false;
-  const res = await fetch(
-    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
-    {
-      method: "POST",
-      body: new URLSearchParams({
-        secret: env.TURNSTILE_SECRET,
-        response: token,
-        remoteip: clientIp(request)
-      })
-    }
-  );
-  const outcome = await res.json();
-  return outcome.success === true;
+  try {
+    const res = await fetch(
+      "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+      {
+        method: "POST",
+        body: new URLSearchParams({
+          secret: env.TURNSTILE_SECRET,
+          response: token,
+          remoteip: clientIp(request)
+        })
+      }
+    );
+    const outcome = await res.json();
+    return outcome.success === true;
+  } catch {
+    return false;
+  }
 }
 function verifyTotp(env, code) {
   if (!env.TOTP_SECRET) return null;
@@ -3351,7 +3366,8 @@ async function handleGate(request, env) {
   const check = await counterCall(env, { action: "check", ip });
   if (!check) return plain(503, "Gate is not configured.");
   if (check.blocked) return plain(429, "Too many attempts. Try again later.");
-  const form = await request.formData();
+  const form = await readForm(request);
+  if (!form) return plain(400, "Bad request.");
   if (check.turnstileRequired) {
     const token = form.get("cf-turnstile-response") || "";
     if (!await verifyTurnstile(env, request, token)) {
@@ -3404,7 +3420,8 @@ async function handleTotp(request, env) {
   const check = await counterCall(env, { action: "check", ip });
   if (!check) return plain(503, "Gate is not configured.");
   if (check.blocked) return plain(429, "Too many attempts. Try again later.");
-  const form = await request.formData();
+  const form = await readForm(request);
+  if (!form) return plain(400, "Bad request.");
   if (check.turnstileRequired) {
     const token = form.get("cf-turnstile-response") || "";
     if (!await verifyTurnstile(env, request, token)) {
@@ -3450,17 +3467,21 @@ async function deviceIdForKey(key) {
   return (await sha256Hex(key)).slice(0, 16);
 }
 async function listDevices(env, prefix) {
-  const listed = await env.ORIGIN_KV.list({ prefix, limit: 100 });
   const devices = [];
-  for (const entry of listed.keys) {
-    devices.push({
-      key: entry.name,
-      id: await deviceIdForKey(entry.name),
-      created: entry.metadata?.created || 0,
-      ip: entry.metadata?.ip || "",
-      ua: entry.metadata?.ua || ""
-    });
-  }
+  let cursor;
+  do {
+    const listed = await env.ORIGIN_KV.list({ prefix, limit: 100, cursor });
+    for (const entry of listed.keys) {
+      devices.push({
+        key: entry.name,
+        id: await deviceIdForKey(entry.name),
+        created: entry.metadata?.created || 0,
+        ip: entry.metadata?.ip || "",
+        ua: entry.metadata?.ua || ""
+      });
+    }
+    cursor = listed.list_complete ? void 0 : listed.cursor;
+  } while (cursor);
   devices.sort((a, b) => b.created - a.created);
   return devices;
 }
@@ -3528,7 +3549,8 @@ async function handleRevoke(request, env) {
   const auth = await requireSessionAndTrust(request, env);
   if (!auth) return gatePage({ error: false, needTurnstile: false });
   if (!sameOriginPost(request)) return plain(403, "Forbidden.");
-  const form = await request.formData();
+  const form = await readForm(request);
+  if (!form) return plain(400, "Bad request.");
   const kind = form.get("kind");
   const id = form.get("id");
   if (kind !== "sess" && kind !== "trust") return plain(400, "Bad request.");

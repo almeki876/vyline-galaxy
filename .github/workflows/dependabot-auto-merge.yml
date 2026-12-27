@@ -1,10 +1,15 @@
 name: dependabot-auto-merge
 
-# Auto-apply dependency updates only after worker-ci has passed.
-# Runs in the base-repo context (workflow_run), so the token can merge.
-# Major updates are never auto-merged: they stay open for a human,
-# which is the alert. Security updates follow the same gate and are
-# merged as soon as CI passes (patch/minor only).
+# Auto-apply dependency updates only after worker-ci has passed on the
+# exact PR head. Runs in the base-repo context (workflow_run); the merge
+# script is taken from main, never from the PR head. Major updates are
+# never auto-merged: they stay open for a human, which is the alert.
+# Security updates follow the same gate (patch/minor only).
+#
+# The merge uses GITHUB_TOKEN, whose push events do not start new
+# workflow runs, so the script explicitly dispatches worker-deploy.yml
+# (workflow_dispatch is exempt) when cloudflare-worker/** changed.
+# Without that, a merged Worker dependency update would never deploy.
 on:
   workflow_run:
     workflows: ["worker-ci"]
@@ -14,6 +19,7 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  actions: write
 
 jobs:
   merge:
@@ -24,39 +30,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - name: Merge patch/minor Dependabot PR, alert on major
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Merge patch/minor Dependabot PR, alert on major, dispatch deploy
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           REPO: ${{ github.repository }}
-        run: |
-          python3 - <<'PY'
-          import json, os, re, subprocess, sys
-
-          def gh(*args):
-              out = subprocess.run(["gh", *args], capture_output=True, text=True)
-              return out
-
-          branch = os.environ["BRANCH"]
-          repo = os.environ["REPO"]
-          prs = json.loads(gh("pr", "list", "--repo", repo, "--head", branch,
-                              "--state", "open", "--json", "number,title,body").stdout or "[]")
-          if not prs:
-              print("no open PR for", branch); sys.exit(0)
-          pr = prs[0]
-          # Grouped updates list several bumps in the body; check each.
-          text = pr["title"] + "\n" + (pr.get("body") or "")
-          bumps = re.findall(r"[Bb]umps? (?:the \S+ group .*?with \d+ updates|.*?)"
-                             r"from (\d+)\.(\d+)\.(\d+)[^\n]*?to (\d+)\.(\d+)\.(\d+)", text)
-          simple = re.findall(r"from (\d+)\.(\d+)\.(\d+) to (\d+)\.(\d+)\.(\d+)", text)
-          pairs = [(tuple(map(int, b[:3])), tuple(map(int, b[3:]))) for b in simple]
-          major = any(new[0] != old[0] for old, new in pairs)
-          if major or not pairs:
-              gh("pr", "comment", str(pr["number"]), "--repo", repo, "--body",
-                 "自動適用しませんでした: メジャー更新（または判定不能）のため、"
-                 "内容を確認して手動でマージしてください。worker-ci は成功しています。")
-              print("major/unknown update left open:", pr["number"]); sys.exit(0)
-          r = gh("pr", "merge", str(pr["number"]), "--repo", repo, "--squash")
-          print(r.stdout, r.stderr)
-          sys.exit(r.returncode)
-          PY
+          CI_NAME: worker-ci
+          DOWNSTREAM_MODE: worker
+        run: python3 .github/scripts/dependabot_auto_merge.py

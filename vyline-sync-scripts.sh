@@ -60,8 +60,9 @@ fetch() {
 }
 
 check_file() {
-  # check_file <path> — 空でない・先頭が #!・sh -n が通る
-  F="$1"
+  # check_file <path> <name> — 空でない・先頭が #!・sh -n が通る・
+  # 自分のファイル名マーカーを含む (別ファイル/切り捨てを弾く)
+  F="$1"; NAME="$2"
   [ -s "$F" ] || return 1
   IFS= read -r FIRST < "$F" 2>/dev/null || return 1
   case "$FIRST" in
@@ -69,6 +70,7 @@ check_file() {
     *) return 1 ;;
   esac
   /system/bin/sh -n "$F" 2>/dev/null || return 1
+  grep -q "$NAME" "$F" || return 1
   return 0
 }
 
@@ -110,7 +112,7 @@ fi
 # ---- 検証 (all-or-nothing) ------------------------------------------------
 echo "$LIST" | while read -r NAME DEST; do
   [ -n "$NAME" ] || continue
-  if ! check_file "$TMP/$NAME"; then
+  if ! check_file "$TMP/$NAME" "$NAME"; then
     echo "CHECK_FAIL $NAME" >> "$TMP/.fail"
   fi
 done
@@ -141,5 +143,11 @@ if [ -f "$TMP/.fail" ]; then
 fi
 
 log "スクリプト7件を同期しました (バックアップ: $BAKDIR)。service2/tunnel2 は次回起動・実行から新版になります"
+# バックアップは直近5件だけ残す (毎晩増えて容量を圧迫しない)
+ls -1d "$BIN"/.script-bak/*/ 2>/dev/null | sort | head -n -5 | while read -r D; do
+  case "$D" in
+    "$BIN"/.script-bak/*/) rm -rf "$D" 2>/dev/null ;;
+  esac
+done
 rm -f "$TMP/.done"
 exit 0

@@ -11,8 +11,9 @@
 #   2. 新しい rootfs がステージングされたら (READY フラグ):
 #      稼働中サーバーを止め、rootfs -> rootfs.prev へ退避し、
 #      ステージングを rootfs へ繰り上げて再起動する。
-#   3. 60 秒以内に /healthz が返らなければロールバックする
-#      (rootfs.prev を戻して再起動)。
+#   3. 120 秒以内に /healthz が返らなければロールバックする
+#      (rootfs.prev を戻して再起動。監視側 service2 の起動待ちと
+#      同じ長さにする。短いと遅いだけの新版を誤って戻してしまう)。
 #   4. 成功したら rootfs.prev を削除し、.image-id を更新する。
 #
 # 安全装置:
@@ -22,6 +23,8 @@
 #   - 実行中は .updating フラグを立て、watchdog の再起動と競合しない
 #   - 手動実行も可能 (watchdog 経由でなくても単独で動く)
 #
+# 終了コード: 0=成功/新イメージなし、1=失敗 (再試行してよい)、
+#   2=ロールバック済み (同じイメージをその晩に再試行しない)
 # ログ: /data/local/vyline/update.log
 # =====================================================================
 
@@ -47,6 +50,10 @@ PATH=/system/bin:/system/xbin:/sbin:/vendor/bin
 export PATH
 
 log() {
+  # 512KB を超えたら後ろ 256KB だけ残す (無制限に育てない)
+  if [ -f "$ULOG" ] && [ "$(wc -c < "$ULOG" 2>/dev/null || echo 0)" -gt 524288 ]; then
+    tail -c 262144 "$ULOG" > "$ULOG.tmp" 2>/dev/null && mv "$ULOG.tmp" "$ULOG"
+  fi
   M="$(date '+%Y-%m-%d %H:%M:%S') [update] $*"
   echo "$M"
   echo "$M" >> "$ULOG"
@@ -100,17 +107,27 @@ start_vyline_bg() {
   "$BIN/vyline-start.sh" >> "$SERVER_LOG" 2>&1 &
 }
 
-# $1 = タイムアウト秒数。/healthz が ok を返したら 0
+# $1 = タイムアウト秒数。/healthz が ok を返したら 0。
+# JSON の空白の有無に依存しない ({"ok": true} でも通す)。
 wait_health() {
   N=0
   while [ $N -lt "$1" ]; do
-    if $BB wget -q -O - "$HEALTH_URL" 2>/dev/null | $BB grep -q '"ok":true'; then
+    if $BB wget -q -O - "$HEALTH_URL" 2>/dev/null | $BB grep -Eq '"ok":[[:space:]]*true'; then
       return 0
     fi
     sleep 3
     N=$((N + 3))
   done
   return 1
+}
+
+# pidfile のプロセスが生きているか。healthz だけでは、止め損ねた
+# 旧プロセスが応答している場合に新版の成功と誤判定してしまう。
+vyline_pid_alive() {
+  [ -f "$PIDFILE" ] || return 1
+  P=$(cat "$PIDFILE" 2>/dev/null)
+  case "$P" in ''|*[!0-9]*) return 1 ;; esac
+  kill -0 "$P" 2>/dev/null
 }
 
 # Ubuntu セッション用のマウント一式 (冪等。実証済みの構成)
@@ -206,7 +223,7 @@ if [ -z "$NEWID" ]; then
   log "ERROR: READY なのに image-id.new がありません。入れ替えを中止します"
   exit 1
 fi
-if [ ! -f "$STAGE/usr/local/bin/vyline-entrypoint" ]; then
+if [ ! -f "$STAGE/usr/local/bin/vyline-entrypoint" ] || [ ! -f "$STAGE/app/package.json" ]; then
   log "ERROR: ステージングされた rootfs が不完全です。入れ替えを中止します"
   exit 1
 fi
@@ -228,13 +245,22 @@ if [ -e "$PREV" ]; then
     rm -rf "$PREV"
   fi
 fi
-mv "$ROOTFS" "$PREV"
-mv "$STAGE" "$ROOTFS"
+if ! mv "$ROOTFS" "$PREV"; then
+  log "ERROR: 現在の rootfs を退避できません。入れ替えを中止して再起動します"
+  start_vyline_bg
+  exit 1
+fi
+if ! mv "$STAGE" "$ROOTFS"; then
+  log "ERROR: 新しい rootfs を配置できません。旧 rootfs を戻して再起動します"
+  mv "$PREV" "$ROOTFS"
+  start_vyline_bg
+  exit 1
+fi
 
 start_vyline_bg
-if wait_health 60; then
+if wait_health 120 && vyline_pid_alive; then
   log "更新に成功しました: image $NEWID"
-  echo "$NEWID" > "$IDFILE"
+  echo "$NEWID" > "$IDFILE" || log "WARN: .image-id を書けませんでした (次回に同じイメージを再適用します)"
   unmount_tree "$PREV"
   if check_deletable "$PREV"; then
     rm -rf "$PREV"
@@ -250,12 +276,15 @@ unmount_tree "$ROOTFS"
 if check_deletable "$ROOTFS"; then
   rm -rf "$ROOTFS"
 fi
-mv "$PREV" "$ROOTFS"
+if ! mv "$PREV" "$ROOTFS"; then
+  log "ERROR: ロールバックの rootfs 復帰に失敗しました。手動確認が必要です"
+fi
 start_vyline_bg
-if wait_health 60; then
+if wait_health 120; then
   log "ロールバック完了。以前のバージョンで起動しています"
 else
   log "ERROR: ロールバック後もヘルスチェックが通りません。watchdog.log と server.log を確認してください"
 fi
 rm -f "$BUILD/READY"
-exit 1
+# 同じイメージをその晩に再試行させないため、通常の失敗 (1) と分ける
+exit 2

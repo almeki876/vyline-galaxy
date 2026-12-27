@@ -150,12 +150,18 @@ find_curl() {
 CURL=$(find_curl)
 
 healthy() {
-  # /healthz が {"ok":true...} を返せば健康
+  # /healthz が {"ok":true...} を返せば健康 (JSON の空白に依存しない)
   if [ -n "$CURL" ]; then
-    "$CURL" -s -m 5 http://127.0.0.1:3000/healthz 2>/dev/null | grep -q '"ok":true'
+    "$CURL" -s -m 5 http://127.0.0.1:3000/healthz 2>/dev/null | grep -Eq '"ok":[[:space:]]*true'
     return $?
   fi
-  $BB wget -q -O - http://127.0.0.1:3000/healthz 2>/dev/null | grep -q '"ok":true'
+  $BB wget -q -O - http://127.0.0.1:3000/healthz 2>/dev/null | grep -Eq '"ok":[[:space:]]*true'
+  return $?
+}
+
+# 更新を1回実行し、結果を返す (0=成功/なし、1=失敗、2=ロールバック済み)
+run_update() {
+  /system/bin/sh "$UPDATE_SH" >> "$BASE/update.log" 2>&1
   return $?
 }
 
@@ -242,9 +248,17 @@ if healthy; then
   # 新しいイメージが無ければ更新スクリプト側ですぐ終わる。ある場合は
   # 入れ替えて再起動まで更新側が行い、失敗すれば自動で戻される。
   # 起動が頻発している状態 (VYLINE_ONLY) では行わない。
+  BOOT_UPDATE_RETRY_AT=0
   if [ "$VYLINE_ONLY" != "1" ] && [ -x "$UPDATE_SH" ]; then
     log "boot update check"
-    /system/bin/sh "$UPDATE_SH" >> "$BASE/update.log" 2>&1
+    run_update
+    URC=$?
+    if [ "$URC" = "1" ]; then
+      # 起動直後は Wi-Fi がまだ繋がっていないことがある。
+      # 一過性の失敗なら10分後にもう1回だけ試す (ロールバック済み=2 は試さない)。
+      BOOT_UPDATE_RETRY_AT=$(( $(date +%s) + 600 ))
+      log "WARN: boot update failed (rc=1); one retry in 10 minutes"
+    fi
   fi
   start_tunnel
 else
@@ -255,6 +269,8 @@ fi
 BACKOFF=15
 FAIL=0
 LAST_UPDATE_DAY=""
+LAST_UPDATE_TRY=0
+BOOT_UPDATE_RETRY_AT=${BOOT_UPDATE_RETRY_AT:-0}
 while true; do
   sleep 30
 
@@ -296,14 +312,34 @@ while true; do
     start_tunnel
   fi
 
-  # 深夜02:00の自動更新 (1日1回、健康なときだけ)
+  # 起動時更新の一過性失敗の再試行 (1回だけ、健康なときだけ)
+  if [ "$BOOT_UPDATE_RETRY_AT" != "0" ] && [ "$FAIL" = "0" ] && [ -x "$UPDATE_SH" ]; then
+    NOW_S=$(date +%s)
+    if [ "$NOW_S" -ge "$BOOT_UPDATE_RETRY_AT" ]; then
+      BOOT_UPDATE_RETRY_AT=0
+      log "boot update retry"
+      run_update
+      log "boot update retry finished (rc=$?)"
+    fi
+  fi
+
+  # 深夜02:00の自動更新 (成功するまで1日1回分、健康なときだけ)。
+  # 一過性の失敗 (Wi-Fi 断など rc=1) は02時台のうち15分間隔で再試行する。
+  # ロールバック済み (rc=2) は同じイメージを繰り返さないため完了扱い。
   HH=$(date '+%H')
   TODAY=$(date '+%Y%m%d')
-  if [ "$HH" = "02" ] && [ "$LAST_UPDATE_DAY" != "$TODAY" ] && [ "$FAIL" = "0" ]; then
-    LAST_UPDATE_DAY="$TODAY"
-    if [ -x "$UPDATE_SH" ]; then
+  if [ "$HH" = "02" ] && [ "$LAST_UPDATE_DAY" != "$TODAY" ] && [ "$FAIL" = "0" ] && [ -x "$UPDATE_SH" ]; then
+    NOW_S=$(date +%s)
+    if [ $((NOW_S - LAST_UPDATE_TRY)) -ge 900 ]; then
+      LAST_UPDATE_TRY=$NOW_S
       log "nightly update check"
-      /system/bin/sh "$UPDATE_SH" >> "$BASE/update.log" 2>&1
+      run_update
+      URC=$?
+      if [ "$URC" = "0" ] || [ "$URC" = "2" ]; then
+        LAST_UPDATE_DAY="$TODAY"
+      else
+        log "WARN: nightly update failed (rc=$URC); will retry within the 02:00 hour"
+      fi
     fi
   fi
 done

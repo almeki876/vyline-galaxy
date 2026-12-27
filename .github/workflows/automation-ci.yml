@@ -12,6 +12,8 @@ on:
       - ".github/scripts/**"
       - ".github/workflows/automation-ci.yml"
       - ".github/workflows/dependabot-auto-merge.yml"
+      - ".github/workflows/worker-bundle-refresh.yml"
+      - ".github/workflows/worker-ci.yml"
   push:
     branches: [main]
     paths:
@@ -19,6 +21,8 @@ on:
       - ".github/scripts/**"
       - ".github/workflows/automation-ci.yml"
       - ".github/workflows/dependabot-auto-merge.yml"
+      - ".github/workflows/worker-bundle-refresh.yml"
+      - ".github/workflows/worker-ci.yml"
 
 permissions:
   contents: read

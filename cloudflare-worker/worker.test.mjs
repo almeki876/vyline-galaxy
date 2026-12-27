@@ -15,11 +15,19 @@ const sha = (t) => createHash("sha256").update(t).digest("hex");
 
 function makeCounterNamespace() {
   const storage = new Map();
+  // Simulate the Durable Object input gate: blockConcurrencyWhile
+  // serializes whole callbacks, as in production.
+  let chain = Promise.resolve();
   const instance = new GateCounter({
     storage: {
       async get(k) { return storage.get(k); },
       async put(k, v) { storage.set(k, v); },
       async delete(k) { storage.delete(k); },
+    },
+    blockConcurrencyWhile(fn) {
+      const run = chain.then(fn, fn);
+      chain = run.catch(() => {});
+      return run;
     },
   });
   return {
@@ -659,7 +667,7 @@ test("malformed form, counter failure, and Turnstile outage fail closed, not 500
       idFromName: () => "gate",
       get: () => ({
         fetch: async () => Response.json({
-          ok: true, blocked: false, turnstileRequired: true,
+          ok: true, blocked: false, turnstileRequired: true, reserved: true,
         }),
       }),
     },
@@ -683,4 +691,357 @@ test("devices page lists and can revoke beyond the first 100 KV keys", async () 
   const rows = html.match(/action="\/__devices\/revoke"/g) || [];
   // 106 sessions (own + 105) + 1 trust entry.
   assert.equal(rows.length, 107);
+});
+
+// ---------------------------------------------------------------------------
+// Latent-root-cause sweep (2026-12-27): parallel lockout bypass, DO
+// read-modify-write races, origin pinning, huge form bodies, KV failure
+// fail-open, relay header/cookie sanitization, cross-origin credential
+// POSTs, WebSocket origin, redirect caching, rotation proliferation.
+// ---------------------------------------------------------------------------
+
+test("parallel wrong passwords cannot bypass per-IP lockout or global cap", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  const res = await Promise.all(
+    Array.from({ length: 12 }, () => worker.fetch(gateForm("wrong", "203.0.113.60"), env)));
+  const evaluated = res.filter((r) => r.status === 401).length;
+  assert.ok(evaluated <= 3, `12 parallel guesses: ${evaluated} evaluated, want <= 3`);
+  assert.equal(res.filter((r) => r.status === 429).length, 12 - evaluated);
+
+  // Distributed parallel batch: global in-flight cap bounds evaluation.
+  const dist = makeEnv();
+  const res2 = await Promise.all(
+    Array.from({ length: 40 }, (_, i) =>
+      worker.fetch(gateForm("wrong", `198.51.100.${i + 1}`), dist.env)));
+  const evaluated2 = res2.filter((r) => r.status === 401).length;
+  assert.ok(evaluated2 <= 30, `40 distributed guesses: ${evaluated2} evaluated, want <= 30`);
+});
+
+test("counter mutations are serialized: TOTP claim and failure counts cannot race", async () => {
+  const m = new Map();
+  let chain = Promise.resolve();
+  const slow = new GateCounter({
+    storage: {
+      async get(k) { await new Promise((r) => setTimeout(r, 10)); return m.get(k); },
+      async put(k, v) { await new Promise((r) => setTimeout(r, 10)); m.set(k, v); },
+      async delete(k) { m.delete(k); },
+    },
+    blockConcurrencyWhile(fn) {
+      const run = chain.then(fn, fn);
+      chain = run.catch(() => {});
+      return run;
+    },
+  });
+  const claim = (counter) => slow.fetch(new Request("https://gate-counter.internal/", {
+    method: "POST", body: JSON.stringify({ action: "claim-totp", counter }),
+  })).then((r) => r.json());
+  const claims = await Promise.all([claim(424242), claim(424242)]);
+  assert.equal(claims.filter((c) => c.claimed).length, 1,
+    "same TOTP counter claimed twice in parallel");
+
+  const fail = () => slow.fetch(new Request("https://gate-counter.internal/", {
+    method: "POST", body: JSON.stringify({ action: "failure", ip: "203.0.113.61" }),
+  })).then((r) => r.json());
+  const fails = await Promise.all(Array.from({ length: 5 }, fail));
+  assert.deepEqual(fails.map((f) => f.count).sort(), [1, 2, 3, 4, 5],
+    "parallel failure increments were lost");
+  assert.ok(m.get("lock:203.0.113.61"), "5 parallel failures must lock");
+  assert.equal(m.get("fail:global")?.count, 5);
+});
+
+test("credential attempts per IP are capped per hour even when password is correct", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  // Correct password without trust issues a pending login each time;
+  // unbounded issuance would burn the daily KV write quota.
+  for (let i = 0; i < 20; i++) {
+    const resp = await worker.fetch(gateForm("test-password", "203.0.113.62"), env);
+    assert.equal(resp.status, 303, `attempt ${i + 1}`);
+  }
+  const over = await worker.fetch(gateForm("test-password", "203.0.113.62"), env);
+  assert.equal(over.status, 429, "21st credential attempt within an hour must be capped");
+});
+
+test("relay origin is pinned to a Quick Tunnel host; poisoned KV origin never relays", async () => {
+  stubFetch();
+  for (const origin of [
+    "https://evil.example",
+    "https://origin-xyz.trycloudflare.com.evil.example",
+    "https://eviltrycloudflare.com",
+    "https://api.trycloudflare.com",
+    "https://trycloudflare.com",
+    "http://origin-xyz.trycloudflare.com",
+    "https://origin-xyz.trycloudflare.com:8443",
+    "https://user:pass@origin-xyz.trycloudflare.com",
+    "https://origin-xyz.trycloudflare.com/path",
+    "https://origin-xyz.trycloudflare.com/?q=1",
+    "https://origin-xyz.trycloudflare.com#frag",
+    "https://origin_xyz.trycloudflare.com",
+    " https://origin-xyz.trycloudflare.com ",
+  ]) {
+    const { env, store } = makeEnv();
+    store.set("origin", origin);
+    fetchCalls = [];
+    const resp = await worker.fetch(authedRequest("/api/line/chats"), env);
+    assert.equal(fetchCalls.length, 0, `poisoned origin relayed: ${origin}`);
+    assert.equal(resp.status, 503, `poisoned origin: ${origin}`);
+    assert.ok(!/vyline/i.test(await resp.text()));
+  }
+  // The exact form the phone script writes (optional trailing slash) works.
+  const { env, store } = makeEnv();
+  store.set("origin", "https://origin-xyz.trycloudflare.com/");
+  fetchCalls = [];
+  const resp = await worker.fetch(authedRequest("/api/line/chats"), env);
+  assert.equal(resp.status, 200);
+  assert.equal(fetchCalls[0].url, `${ORIGIN}/api/line/chats`);
+});
+
+test("huge credential form bodies are rejected before parsing", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  let resp = await worker.fetch(new Request("https://gate.example/__gate", {
+    method: "POST", body: "password=" + "x".repeat(200000),
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      "CF-Connecting-IP": "203.0.113.63", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 413);
+  assert.ok(!resp.headers.get("set-cookie")?.includes("vyline_gate="));
+
+  // Chunked / no Content-Length must be capped while streaming too.
+  const big = "password=" + "y".repeat(200000);
+  resp = await worker.fetch(new Request("https://gate.example/__gate", {
+    method: "POST",
+    body: new ReadableStream({
+      pull(controller) {
+        if (this.sent) {
+          controller.close();
+        } else {
+          this.sent = true;
+          controller.enqueue(new TextEncoder().encode(big));
+        }
+      },
+    }),
+    duplex: "half",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      "CF-Connecting-IP": "203.0.113.64", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 413);
+});
+
+test("KV failure fails closed with a generic 503, never an unhandled error", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  env.ORIGIN_KV.get = async () => { throw new Error("kv down"); };
+  const resp = await worker.fetch(authedRequest("/api/line/chats"), env);
+  assert.equal(resp.status, 503);
+  assert.ok(!/vyline/i.test(await resp.text()));
+  assert.equal(fetchCalls.length, 0);
+  assert.equal(resp.headers.get("cache-control"), "no-store");
+});
+
+test("relay response cannot leak origin host or overwrite gate cookies", async () => {
+  const { env } = makeEnv();
+  fetchCalls = [];
+  globalThis.fetch = async (input, init) => {
+    const req = input instanceof Request ? input : new Request(input, init);
+    fetchCalls.push(req);
+    const headers = new Headers({
+      Location: "https://origin-xyz.trycloudflare.com/next?x=1",
+    });
+    headers.append("Set-Cookie", "vyline_gate=evil; Path=/");
+    headers.append("Set-Cookie", "Vyline_Trust=evil; Path=/");
+    headers.append("Set-Cookie", "app=1; Domain=slimy-avatar935.workers.dev; Path=/");
+    headers.append("Set-Cookie", "app2=keep; Path=/; HttpOnly");
+    return new Response("ok", { status: 302, headers });
+  };
+  const resp = await worker.fetch(authedRequest("/api/line/chats"), env);
+  assert.equal(resp.status, 302);
+  assert.equal(resp.headers.get("location"), "https://gate.example/next?x=1");
+  const cookies = resp.headers.getSetCookie().join("\n");
+  assert.ok(!/vyline_gate=evil/i.test(cookies), "origin overwrote gate session cookie");
+  assert.ok(!/vyline_trust=evil/i.test(cookies), "origin overwrote trust cookie");
+  assert.ok(!/Domain=/i.test(cookies), "relayed cookie kept a Domain attribute");
+  assert.match(cookies, /app=1/);
+  assert.match(cookies, /app2=keep/);
+});
+
+test("spoofable forwarding headers and embedded gate tokens never reach origin", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  const resp = await worker.fetch(new Request("https://gate.example/api/line/chats", {
+    headers: {
+      Cookie: `vyline_gate=${SESS}; app=1, vyline_trust=${TRUST}; ` +
+        `other="x vyline_pending=${PENDING}"; clean=keep-me`,
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+      "x-vyline-local-request": "1",
+      "x-forwarded-for": "127.0.0.1",
+      "x-forwarded-host": "evil.example",
+      "x-original-url": "/admin",
+      "x-rewrite-url": "/admin",
+      forwarded: "for=127.0.0.1",
+      "x-real-ip": "127.0.0.1",
+      "true-client-ip": "127.0.0.1",
+    },
+  }), env);
+  assert.equal(resp.status, 200);
+  const sent = fetchCalls[0];
+  for (const name of ["x-vyline-local-request", "x-forwarded-for", "x-original-url",
+    "x-rewrite-url", "forwarded", "x-real-ip", "true-client-ip"]) {
+    assert.equal(sent.headers.get(name), null, `${name} forwarded to origin`);
+  }
+  // x-forwarded-host, if present at all, must be the gate host we set.
+  const xfh = sent.headers.get("x-forwarded-host");
+  assert.ok(xfh === null || xfh === "gate.example", `x-forwarded-host=${xfh}`);
+  const cookie = sent.headers.get("Cookie") || "";
+  assert.ok(!cookie.includes(TRUST), "embedded trust token forwarded");
+  assert.ok(!cookie.includes(PENDING), "embedded pending token forwarded");
+  assert.ok(!cookie.includes(SESS), "session token forwarded");
+  assert.ok(cookie.includes("clean=keep-me"), "clean app cookie must pass");
+});
+
+test("cross-origin credential POSTs are refused; same-origin login redirects are no-store", async () => {
+  stubFetch();
+  const { env, store } = makeEnv();
+  const gatePost = (extra) => {
+    const form = new FormData();
+    form.set("password", "test-password");
+    return new Request("https://gate.example/__gate", {
+      method: "POST", body: form,
+      headers: {
+        Cookie: `vyline_trust=${TRUST}`,
+        "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test", ...extra,
+      },
+    });
+  };
+  let resp = await worker.fetch(gatePost({ Origin: "https://evil.example" }), env);
+  assert.equal(resp.status, 403, "cross-origin password POST must be refused");
+  assert.ok(!resp.headers.get("set-cookie")?.includes("vyline_gate="));
+  resp = await worker.fetch(gatePost({ "Sec-Fetch-Site": "cross-site" }), env);
+  assert.equal(resp.status, 403);
+
+  // TOTP POST cross-origin: refused, pending login survives for the owner.
+  const code = totpCode();
+  const form = new FormData();
+  form.set("code", code);
+  resp = await worker.fetch(new Request("https://gate.example/__totp", {
+    method: "POST", body: form,
+    headers: {
+      Cookie: `vyline_pending=${PENDING}`, Origin: "https://evil.example",
+      "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+    },
+  }), env);
+  assert.equal(resp.status, 403, "cross-origin TOTP POST must be refused");
+  assert.ok(store.has(`pending:${sha(PENDING)}`), "pending must survive CSRF attempt");
+
+  resp = await worker.fetch(gatePost({ Origin: "https://gate.example" }), env);
+  assert.equal(resp.status, 303);
+  assert.equal(resp.headers.get("cache-control"), "no-store");
+  assert.equal(resp.headers.get("referrer-policy"), "no-referrer");
+  assert.equal(resp.headers.get("x-robots-tag"), "noindex, nofollow");
+});
+
+test("cross-origin WebSocket upgrade is refused; same-origin upgrade relays without gate cookies", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  let resp = await worker.fetch(authedRequest("/ws", {
+    Upgrade: "websocket", Origin: "https://evil.example",
+  }), env);
+  assert.equal(resp.status, 403);
+  assert.equal(fetchCalls.length, 0);
+  resp = await worker.fetch(authedRequest("/ws", {
+    Upgrade: "websocket", Origin: "https://gate.example",
+  }), env);
+  assert.equal(resp.status, 200);
+  assert.equal(fetchCalls.length, 1);
+  assert.ok(!(fetchCalls[0].headers.get("Cookie") || "").includes("vyline_gate="));
+});
+
+test("parallel rotation of one session mints a single replacement", async () => {
+  stubFetch();
+  const { env, store } = makeEnv();
+  store.set(`sess:${sha(SESS)}`, JSON.stringify({
+    created: Date.now() - 25 * 60 * 60 * 1000 - 12345,
+    ip: "203.0.113.1", ua: "test",
+  }));
+  const res = await Promise.all(
+    Array.from({ length: 5 }, () =>
+      worker.fetch(authedRequest("/", { Accept: "text/html" }), env)));
+  const tokens = res.map((r) =>
+    (r.headers.get("set-cookie") || "").match(/vyline_gate=([0-9a-f]{64})/)?.[1]);
+  assert.ok(tokens.every(Boolean), "every parallel request gets the rotated cookie");
+  assert.equal(new Set(tokens).size, 1, "parallel rotation minted multiple sessions");
+  const sessKeys = [...store.keys()].filter((k) => k.startsWith("sess:"));
+  assert.equal(sessKeys.length, 2, "old grace key + one replacement only");
+});
+
+test("extra crafted paths, gate-path variants, methods, and self-pairing variants stay closed", async () => {
+  stubFetch();
+  const { env } = makeEnv();
+  for (const path of [
+    "/%2e%2e%5cevil.example/steal",
+    "/..%2fevil.example/steal",
+    "/%c0%af%2fevil.example/steal",
+    "/@evil.example/steal",
+    "/%09%2fevil.example/steal",
+    "/api/%2e%2e/%2e%2e/admin",
+    "/%e2%88%95%2fevil.example/steal",
+  ]) {
+    fetchCalls = [];
+    const resp = await worker.fetch(authedRequest(path), env);
+    for (const req of fetchCalls) {
+      assert.equal(new URL(req.url).host, "origin-xyz.trycloudflare.com", path);
+    }
+    assert.ok(resp.status === 200 || resp.status === 400, path);
+  }
+  // Gate endpoint spelling variants must not authenticate or relay.
+  for (const path of ["/__gate/", "/__GATE", "/%5f%5fgate", "/__gate%2f", "/__totp/"]) {
+    fetchCalls = [];
+    const form = new FormData();
+    form.set("password", "test-password");
+    const resp = await worker.fetch(new Request(`https://gate.example${path}`, {
+      method: "POST", body: form,
+      headers: { "CF-Connecting-IP": "203.0.113.65", "User-Agent": "test" },
+    }), env);
+    assert.ok(!resp.headers.get("set-cookie")?.includes("vyline_gate="), path);
+    assert.equal(fetchCalls.length, 0, path);
+  }
+  // Unauthenticated non-GET methods get the gate page, never a relay.
+  for (const method of ["PUT", "DELETE", "PATCH", "OPTIONS"]) {
+    fetchCalls = [];
+    const resp = await worker.fetch(new Request("https://gate.example/api/line/chats", {
+      method, headers: { "CF-Connecting-IP": "203.0.113.66" },
+    }), env);
+    assert.match(await resp.text(), /合言葉/, method);
+    assert.equal(fetchCalls.length, 0, method);
+  }
+  // Self-pairing spelling variants carry no assertion (forged one stripped).
+  for (const path of [
+    "/api/auth/subdevices/self-pairing/",
+    "/api/auth/subdevices/%73elf-pairing",
+    "/api/auth/subdevices/self-pairing/extra",
+  ]) {
+    fetchCalls = [];
+    const resp = await worker.fetch(new Request(`https://gate.example${path}`, {
+      method: "POST", body: "{}",
+      headers: {
+        Cookie: `vyline_gate=${SESS}; vyline_trust=${TRUST}`,
+        "CF-Connecting-IP": "203.0.113.1", "User-Agent": "test",
+        "x-vyline-gate-assertion": "forged",
+      },
+    }), env);
+    assert.equal(resp.status, 200, path);
+    assert.equal(fetchCalls[0].headers.get("x-vyline-gate-assertion"), null, path);
+  }
+  // Gate page hardening headers.
+  const resp = await worker.fetch(new Request("https://gate.example/", {
+    headers: { "CF-Connecting-IP": "203.0.113.67" },
+  }), env);
+  assert.match(resp.headers.get("permissions-policy") || "", /camera=\(\)/);
+  assert.equal(resp.headers.get("cross-origin-opener-policy"), "same-origin");
+  assert.equal(resp.headers.get("cache-control"), "no-store");
 });

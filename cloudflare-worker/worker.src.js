@@ -40,6 +40,10 @@
 //    within an hour), both forms require a Turnstile token, verified
 //    server-side BEFORE the credential is evaluated.
 //  - Global failure counter (1h window): single "account" gate.
+//  - Credential evaluations are reserved in the DO before checking
+//    (max 3 in flight per IP, 30 globally, 20 attempts/IP/hour), so
+//    parallel batches cannot bypass the sequential lockout, and DO
+//    mutations are serialized with blockConcurrencyWhile.
 //  - TOTP codes are single-use (used counters recorded in the DO).
 //  - Tarpit: failed responses are delayed 1-3s and are uniform.
 //  - Logging: structured console.log (Workers Logs). No KV log
@@ -90,6 +94,17 @@ const DELAY_BASE_MS = 2000;
 const DELAY_MAX_MS = 5 * 60 * 1000;
 const GLOBAL_WINDOW_MS = 60 * 60 * 1000;
 const GLOBAL_FAILS_TURNSTILE = 30;
+// Parallel credential evaluations are reserved in the counter DO
+// before the credential is checked, so a parallel batch cannot
+// evaluate more guesses than the sequential lockout would allow.
+// Attempts per IP are also capped per hour (successes included) so
+// pending/session issuance cannot burn the daily KV write quota.
+const MAX_INFLIGHT_PER_IP = 3;
+const MAX_INFLIGHT_GLOBAL = 30;
+const MAX_ATTEMPTS_PER_IP_HOUR = 20;
+const ATTEMPT_WINDOW_MS = 60 * 60 * 1000;
+const INFLIGHT_TTL_MS = 60 * 1000;
+const MAX_FORM_BYTES = 16 * 1024;
 const GATE_COOKIE_NAMES = new Set([COOKIE_NAME, TRUST_COOKIE_NAME, PENDING_COOKIE_NAME]);
 const SECURITY_HEADERS = {
   "content-security-policy":
@@ -101,6 +116,9 @@ const SECURITY_HEADERS = {
   "referrer-policy": "no-referrer",
   "cache-control": "no-store",
   "x-robots-tag": "noindex, nofollow",
+  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=()",
+  "cross-origin-opener-policy": "same-origin",
+  "cross-origin-resource-policy": "same-origin",
 };
 
 function randomHex(bytes) {
@@ -141,7 +159,9 @@ function sleep(ms) {
 }
 
 function clientIp(request) {
-  return request.headers.get("CF-Connecting-IP") || "unknown";
+  // CF sets this header; bound its length anyway so it can never
+  // become an unbounded Durable Object key or log field.
+  return (request.headers.get("CF-Connecting-IP") || "unknown").slice(0, 64);
 }
 
 function cookieValue(request, name) {
@@ -278,7 +298,17 @@ function originDownPage() {
 // ---------------------------------------------------------------------------
 export class GateCounter {
   constructor(ctx) {
+    this.ctx = ctx;
     this.storage = ctx.storage;
+    // In-flight reservations and hourly attempt counts live in
+    // memory only: this is a single DO instance, so memory is
+    // coherent, and a flood of credential POSTs cannot burn the
+    // DO storage write quota. Eviction resets them, which only
+    // momentarily relaxes the parallel cap; lockouts, failure
+    // counts, and TOTP claims below stay in storage.
+    this.inflight = new Map(); // ip -> reservation timestamps
+    this.inflightGlobal = [];
+    this.attempts = new Map(); // ip -> { count, expiresAt }
   }
 
   async read(key, now) {
@@ -345,6 +375,61 @@ export class GateCounter {
     await this.storage.delete(`delay:${ip}`);
   }
 
+  // Atomically reserve one credential evaluation. Without this, a
+  // parallel batch all passes the lockout check before any failure
+  // is recorded and evaluates unlimited guesses at once. The
+  // reservation is held through the tarpit and released afterwards;
+  // a leaked reservation expires on its own.
+  async begin(ip) {
+    const now = Date.now();
+    const state = await this.check(ip);
+    if (state.blocked) return { ...state, reserved: false };
+    const prune = (list) => list.filter((t) => now - t < INFLIGHT_TTL_MS);
+    const inflightIp = prune(this.inflight.get(ip) || []);
+    this.inflightGlobal = prune(this.inflightGlobal);
+    if (inflightIp.length >= MAX_INFLIGHT_PER_IP ||
+        this.inflightGlobal.length >= MAX_INFLIGHT_GLOBAL) {
+      this.inflight.set(ip, inflightIp);
+      return { blocked: true, reserved: false, turnstileRequired: state.turnstileRequired };
+    }
+    let attempts = this.attempts.get(ip);
+    if (attempts && attempts.expiresAt <= now) {
+      this.attempts.delete(ip);
+      attempts = undefined;
+    }
+    if ((attempts?.count || 0) >= MAX_ATTEMPTS_PER_IP_HOUR) {
+      return { blocked: true, reserved: false, turnstileRequired: state.turnstileRequired };
+    }
+    if (this.attempts.size >= 20000 && !attempts) {
+      // Bound memory under a distributed flood: drop expired
+      // windows; if still full, admit without recording rather
+      // than locking out a fresh owner IP (lockout and in-flight
+      // caps still apply).
+      for (const [key, entry] of this.attempts) {
+        if (entry.expiresAt <= now) this.attempts.delete(key);
+      }
+    }
+    if (attempts || this.attempts.size < 20000) {
+      this.attempts.set(ip, {
+        count: (attempts?.count || 0) + 1,
+        expiresAt: attempts?.expiresAt || now + ATTEMPT_WINDOW_MS,
+      });
+    }
+    inflightIp.push(now);
+    this.inflight.set(ip, inflightIp);
+    this.inflightGlobal.push(now);
+    return { blocked: false, reserved: true, turnstileRequired: state.turnstileRequired };
+  }
+
+  async release(ip) {
+    const inflightIp = this.inflight.get(ip) || [];
+    inflightIp.shift();
+    if (inflightIp.length) this.inflight.set(ip, inflightIp);
+    else this.inflight.delete(ip);
+    this.inflightGlobal.shift();
+    return {};
+  }
+
   // Atomically claim a TOTP counter. Returns true if it was unused.
   async claimTotpCounter(counter) {
     const now = Date.now();
@@ -355,17 +440,32 @@ export class GateCounter {
   }
 
   async fetch(request) {
-    const body = await request.json().catch(() => ({}));
-    let result;
-    if (body.action === "check") result = await this.check(body.ip);
-    else if (body.action === "failure") result = await this.failure(body.ip);
-    else if (body.action === "clear") result = await this.clear(body.ip).then(() => ({}));
-    else if (body.action === "claim-totp") {
-      result = { claimed: await this.claimTotpCounter(body.counter) };
-    } else {
-      return Response.json({ ok: false }, { status: 400 });
+    // Serialize every read-modify-write. Durable Objects interleave
+    // concurrent events at await points, so without the input gate
+    // parallel failures lose increments and a TOTP counter can be
+    // claimed twice.
+    const run = async () => {
+      const body = await request.json().catch(() => ({}));
+      const ipOk = typeof body.ip === "string" &&
+        body.ip.length > 0 && body.ip.length <= 64;
+      let result;
+      if (body.action === "check" && ipOk) result = await this.check(body.ip);
+      else if (body.action === "begin" && ipOk) result = await this.begin(body.ip);
+      else if (body.action === "release" && ipOk) result = await this.release(body.ip);
+      else if (body.action === "failure" && ipOk) result = await this.failure(body.ip);
+      else if (body.action === "clear" && ipOk) {
+        result = await this.clear(body.ip).then(() => ({}));
+      } else if (body.action === "claim-totp" && Number.isInteger(body.counter)) {
+        result = { claimed: await this.claimTotpCounter(body.counter) };
+      } else {
+        return Response.json({ ok: false }, { status: 400 });
+      }
+      return Response.json({ ok: true, ...result });
+    };
+    if (this.ctx.blockConcurrencyWhile) {
+      return this.ctx.blockConcurrencyWhile(run);
     }
-    return Response.json({ ok: true, ...result });
+    return run();
   }
 }
 
@@ -386,13 +486,46 @@ async function counterCall(env, body) {
   }
 }
 
-// Parses a form body, returning null for malformed submissions
-// (wrong content type, truncated multipart) instead of throwing.
+// Parses a credential form body with a hard size cap, enforced
+// while streaming so a chunked body without Content-Length cannot
+// make the Worker buffer an unbounded submission. Returns
+// { form }, { form: null } for malformed submissions, or
+// { tooLarge: true }.
 async function readForm(request) {
+  const declared = Number(request.headers.get("content-length"));
+  if (Number.isFinite(declared) && declared > MAX_FORM_BYTES) {
+    try {
+      await request.body?.cancel();
+    } catch { /* already closed */ }
+    return { tooLarge: true };
+  }
   try {
-    return await request.formData();
+    if (!request.body) return { form: await request.formData() };
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > MAX_FORM_BYTES) {
+        await reader.cancel().catch(() => {});
+        return { tooLarge: true };
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    const form = await new Response(bytes, {
+      headers: { "content-type": request.headers.get("content-type") || "" },
+    }).formData();
+    return { form };
   } catch {
-    return null;
+    return { form: null };
   }
 }
 
@@ -555,7 +688,7 @@ function newRecord(request) {
 async function issueSession(env, request, extraCookies) {
   const token = randomHex(32);
   await putToken(env, "sess:", token, newRecord(request), SESSION_TTL_SECONDS);
-  const headers = new Headers({ Location: "/" });
+  const headers = new Headers({ Location: "/", ...SECURITY_HEADERS });
   headers.append("Set-Cookie", cookieHeader(COOKIE_NAME, token, SESSION_TTL_SECONDS));
   for (const c of extraCookies || []) headers.append("Set-Cookie", c);
   return new Response(null, { status: 303, headers });
@@ -565,18 +698,51 @@ async function issueSession(env, request, extraCookies) {
 // session). The old hashed key stays valid for a short grace period
 // so parallel in-flight requests do not bounce to the gate page.
 // Returns the Set-Cookie value for the new token, or null.
+// One replacement per old session per isolate: parallel tabs
+// presenting the same day-old (or legacy) token during the grace
+// window must not each mint a fresh 7-day session that revoking
+// the original would not reach. The in-flight promise is cached
+// synchronously, before any await, so parallel calls share it.
+const rotationCache = new Map();
 async function maybeRotateSession(env, request, token, found) {
   const age = Date.now() - recordCreatedMs(found.record);
   if (!found.legacy && age < SESSION_ROTATE_AFTER_MS) return null;
   if (request.method !== "GET") return null;
   if (!(request.headers.get("Accept") || "").includes("text/html")) return null;
-  const next = randomHex(32);
-  await putToken(env, "sess:", next, newRecord(request), SESSION_TTL_SECONDS);
-  await env.ORIGIN_KV.put(found.key, JSON.stringify(found.record), {
-    expirationTtl: ROTATION_GRACE_SECONDS,
+  const cacheKey = `${found.key}:${recordCreatedMs(found.record)}`;
+  const cached = rotationCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.promise.catch(() => null);
+  }
+  const promise = (async () => {
+    const next = randomHex(32);
+    await putToken(env, "sess:", next, newRecord(request), SESSION_TTL_SECONDS);
+    await env.ORIGIN_KV.put(found.key, JSON.stringify(found.record), {
+      expirationTtl: ROTATION_GRACE_SECONDS,
+    });
+    logEvent(request, "gate_session_rotated");
+    return cookieHeader(COOKIE_NAME, next, SESSION_TTL_SECONDS);
+  })();
+  if (rotationCache.size >= 1000) {
+    for (const [key, entry] of rotationCache) {
+      if (entry.expiresAt <= Date.now()) rotationCache.delete(key);
+    }
+    if (rotationCache.size >= 1000) {
+      rotationCache.delete(rotationCache.keys().next().value);
+    }
+  }
+  rotationCache.set(cacheKey, {
+    promise,
+    expiresAt: Date.now() + ROTATION_GRACE_SECONDS * 1000,
   });
-  logEvent(request, "gate_session_rotated");
-  return cookieHeader(COOKIE_NAME, next, SESSION_TTL_SECONDS);
+  try {
+    return await promise;
+  } catch {
+    // Rotation is best-effort: a KV hiccup must not turn a good
+    // relayed response into an error. The old session still works.
+    rotationCache.delete(cacheKey);
+    return null;
+  }
 }
 
 let assertionKeyCache = null;
@@ -633,13 +799,19 @@ async function verifyAccessJwt(request, env) {
 
 async function handleGate(request, env) {
   if (!gateConfigured(env)) return plain(503, "Gate is not configured.");
+  // A cross-origin form must not spend the owner's lockout budget
+  // or mint pending/session cookies in the owner's browser.
+  if (!sameOriginPost(request)) return plain(403, "Forbidden.");
   const ip = clientIp(request);
-  const check = await counterCall(env, { action: "check", ip });
-  if (!check) return plain(503, "Gate is not configured.");
-  if (check.blocked) return plain(429, "Too many attempts. Try again later.");
-
-  const form = await readForm(request);
+  const { form, tooLarge } = await readForm(request);
+  if (tooLarge) return plain(413, "Bad request.");
   if (!form) return plain(400, "Bad request.");
+  const check = await counterCall(env, { action: "begin", ip });
+  if (!check) return plain(503, "Gate is not configured.");
+  if (check.blocked || !check.reserved) {
+    return plain(429, "Too many attempts. Try again later.");
+  }
+  try {
   if (check.turnstileRequired) {
     const token = form.get("cf-turnstile-response") || "";
     if (!(await verifyTurnstile(env, request, token))) {
@@ -688,23 +860,30 @@ async function handleGate(request, env) {
   const pending = randomHex(32);
   await putToken(env, "pending:", pending, newRecord(request), PENDING_TTL_SECONDS);
   logEvent(request, "totp_challenge_issued");
-  const headers = new Headers({ Location: "/__totp" });
+  const headers = new Headers({ Location: "/__totp", ...SECURITY_HEADERS });
   headers.append("Set-Cookie", cookieHeader(PENDING_COOKIE_NAME, pending, PENDING_TTL_SECONDS));
   return new Response(null, { status: 303, headers });
+  } finally {
+    await counterCall(env, { action: "release", ip });
+  }
 }
 
 async function handleTotp(request, env) {
   if (!gateConfigured(env)) return plain(503, "Gate is not configured.");
+  if (!sameOriginPost(request)) return plain(403, "Forbidden.");
   const pendingToken = cookieValue(request, PENDING_COOKIE_NAME);
   const pending = await getPending(env, pendingToken);
   if (!pending) return gatePage({ error: false, needTurnstile: false });
   const ip = clientIp(request);
-  const check = await counterCall(env, { action: "check", ip });
-  if (!check) return plain(503, "Gate is not configured.");
-  if (check.blocked) return plain(429, "Too many attempts. Try again later.");
-
-  const form = await readForm(request);
+  const { form, tooLarge } = await readForm(request);
+  if (tooLarge) return plain(413, "Bad request.");
   if (!form) return plain(400, "Bad request.");
+  const check = await counterCall(env, { action: "begin", ip });
+  if (!check) return plain(503, "Gate is not configured.");
+  if (check.blocked || !check.reserved) {
+    return plain(429, "Too many attempts. Try again later.");
+  }
+  try {
   if (check.turnstileRequired) {
     const token = form.get("cf-turnstile-response") || "";
     if (!(await verifyTurnstile(env, request, token))) {
@@ -741,6 +920,9 @@ async function handleTotp(request, env) {
     cookieHeader(TRUST_COOKIE_NAME, trust, TRUST_TTL_SECONDS),
     clearCookieHeader(PENDING_COOKIE_NAME),
   ]);
+  } finally {
+    await counterCall(env, { action: "release", ip });
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -851,7 +1033,8 @@ async function handleRevoke(request, env) {
   const auth = await requireSessionAndTrust(request, env);
   if (!auth) return gatePage({ error: false, needTurnstile: false });
   if (!sameOriginPost(request)) return plain(403, "Forbidden.");
-  const form = await readForm(request);
+  const { form, tooLarge } = await readForm(request);
+  if (tooLarge) return plain(413, "Bad request.");
   if (!form) return plain(400, "Bad request.");
   const kind = form.get("kind");
   const id = form.get("id");
@@ -862,7 +1045,7 @@ async function handleRevoke(request, env) {
     await env.ORIGIN_KV.delete(target.key);
     logEvent(request, "gate_device_revoked", `kind=${kind} id=${id}`);
   }
-  const headers = new Headers({ Location: "/__devices" });
+  const headers = new Headers({ Location: "/__devices", ...SECURITY_HEADERS });
   // Revoking your own session/trust logs this browser out.
   if (kind === "sess" && target?.key === auth.session.key) {
     headers.set("Location", "/");
@@ -876,9 +1059,9 @@ async function handleRevoke(request, env) {
 
 async function handleLogout(request, env) {
   if (!sameOriginPost(request)) return plain(403, "Forbidden.");
-  const form = await request.formData().catch(() => null);
+  const { form } = await readForm(request);
   await deleteToken(env, "sess:", cookieValue(request, COOKIE_NAME));
-  const headers = new Headers({ Location: "/" });
+  const headers = new Headers({ Location: "/", ...SECURITY_HEADERS });
   headers.append("Set-Cookie", clearCookieHeader(COOKIE_NAME));
   if (form?.get("trust") === "1") {
     await deleteToken(env, "trust:", cookieValue(request, TRUST_COOKIE_NAME));
@@ -888,34 +1071,62 @@ async function handleLogout(request, env) {
   return new Response(null, { status: 303, headers });
 }
 
-// Builds the relay target with the host pinned to the KV origin.
-function buildRelayTarget(origin, url) {
+// The KV origin is only ever the exact form the phone script
+// writes: https://<label>.trycloudflare.com with an optional
+// trailing slash. Anything else (another host, a port, userinfo,
+// a path, api.trycloudflare.com) means the KV value was poisoned
+// or misregistered, and relaying would hand the authenticated
+// request and app cookies to the wrong host. Fail closed instead.
+const ORIGIN_PATTERN =
+  /^https:\/\/[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\.trycloudflare\.com\/?$/;
+function validOrigin(origin) {
+  if (typeof origin !== "string" || !ORIGIN_PATTERN.test(origin)) return null;
   let originUrl;
   try {
     originUrl = new URL(origin);
   } catch {
     return null;
   }
-  if (originUrl.protocol !== "https:" || !originUrl.host) return null;
+  if (originUrl.hostname === "api.trycloudflare.com") return null;
+  return originUrl.origin;
+}
+
+// Builds the relay target with the host pinned to the KV origin.
+function buildRelayTarget(origin, url) {
+  const pinned = validOrigin(origin);
+  if (!pinned) return null;
   if (/^\/(?:[/\\]|%2f|%5c)/i.test(url.pathname)) return null;
-  const target = new URL(originUrl.origin);
+  const target = new URL(pinned);
   target.pathname = url.pathname;
   target.search = url.search;
-  if (target.protocol !== originUrl.protocol ||
-      target.host !== originUrl.host) {
+  if (target.protocol !== "https:" ||
+      target.host !== new URL(pinned).host) {
     return null;
   }
   return target;
 }
 
 // Gate cookies must never reach the Vyline backend (or anywhere
-// else). Subdevice and other app cookies pass through unchanged.
-function stripGateCookies(request) {
+// else). Drop not only well-formed gate cookie pairs but any
+// cookie part that embeds a gate cookie name or one of the actual
+// token values (comma/tab/quoted embeddings a downstream parser
+// might split differently). Clean app cookies pass unchanged.
+function stripGateCookies(request, tokenValues) {
   const cookie = request.headers.get("Cookie");
   if (!cookie) return;
+  const tokens = (tokenValues || []).filter(Boolean);
   const kept = cookie.split(";").map((part) => part.trim()).filter((part) => {
+    if (!part) return false;
     const name = part.split("=", 1)[0].trim();
-    return part && !GATE_COOKIE_NAMES.has(name);
+    if (GATE_COOKIE_NAMES.has(name)) return false;
+    const lower = part.toLowerCase();
+    for (const gateName of GATE_COOKIE_NAMES) {
+      if (lower.includes(`${gateName}=`)) return false;
+    }
+    for (const token of tokens) {
+      if (part.includes(token)) return false;
+    }
+    return true;
   });
   if (kept.length) {
     request.headers.set("Cookie", kept.join("; "));
@@ -924,8 +1135,71 @@ function stripGateCookies(request) {
   }
 }
 
-export default {
-  async fetch(request, env) {
+// Client-supplied forwarding/identity headers must not reach the
+// backend, where they could be mistaken for proxy assertions
+// (local-request flags, forwarded client IP/host, original URL).
+// The only forwarding facts forwarded are the ones we set here.
+function stripSpoofableHeaders(relayRequest, requestUrl) {
+  for (const name of [...relayRequest.headers.keys()]) {
+    const lower = name.toLowerCase();
+    if (lower.startsWith("x-vyline-") || lower.startsWith("cf-") ||
+        lower.startsWith("x-forwarded-") ||
+        lower === "forwarded" || lower === "x-real-ip" ||
+        lower === "true-client-ip" || lower === "x-original-url" ||
+        lower === "x-rewrite-url" || lower === "x-host") {
+      relayRequest.headers.delete(name);
+    }
+  }
+  relayRequest.headers.set("x-forwarded-host", requestUrl.host);
+  relayRequest.headers.set("x-forwarded-proto", "https");
+}
+
+// The origin must not leak its tunnel host to the browser (a
+// redirect there would bypass the gate and expose the direct
+// address), overwrite gate cookies, or plant Domain cookies that
+// other workers under the account subdomain would receive.
+function sanitizeRelayResponse(resp, requestUrl, origin) {
+  if (resp.status === 101) return resp;
+  const headers = new Headers(resp.headers);
+  const location = headers.get("Location");
+  if (location) {
+    try {
+      const parsed = new URL(location, origin);
+      if (parsed.host === new URL(origin).host) {
+        headers.set("Location",
+          `${requestUrl.origin}${parsed.pathname}${parsed.search}${parsed.hash}`);
+      }
+    } catch {
+      headers.delete("Location");
+    }
+  }
+  for (const name of ["link", "refresh"]) {
+    const value = headers.get(name);
+    if (value && value.includes(origin)) {
+      headers.set(name, value.split(origin).join(requestUrl.origin));
+    }
+  }
+  const setCookies = typeof resp.headers.getSetCookie === "function"
+    ? resp.headers.getSetCookie() : [];
+  if (setCookies.length) {
+    headers.delete("set-cookie");
+    for (const cookie of setCookies) {
+      const name = cookie.split("=", 1)[0].trim().toLowerCase();
+      if (GATE_COOKIE_NAMES.has(name)) continue;
+      const attrs = cookie.split(";").map((part) => part.trim()).filter((part, i) =>
+        i === 0 || part.split("=", 1)[0].trim().toLowerCase() !== "domain");
+      headers.append("Set-Cookie", attrs.join("; "));
+    }
+  }
+  const nullBody = [204, 205, 304].includes(resp.status);
+  return new Response(nullBody ? null : resp.body, {
+    status: resp.status,
+    statusText: resp.statusText,
+    headers,
+  });
+}
+
+async function handleRequest(request, env) {
     const url = new URL(request.url);
 
     if (url.pathname === "/__gate" && request.method === "POST") {
@@ -980,16 +1254,28 @@ export default {
       });
     }
 
-    const origin = await env.ORIGIN_KV.get("origin");
+    const origin = validOrigin(await env.ORIGIN_KV.get("origin"));
     if (!origin) {
+      logEvent(request, "origin_invalid");
       return originDownPage();
     }
     const target = buildRelayTarget(origin, url);
     if (!target) {
       return plain(400, "Bad request.");
     }
+    // Cross-site WebSocket hijacking: an upgrade from another
+    // origin must not ride the owner's session.
+    if ((request.headers.get("Upgrade") || "").toLowerCase() === "websocket" &&
+        !sameOriginPost(request)) {
+      return plain(403, "Forbidden.");
+    }
     const relayRequest = new Request(target, request);
-    stripGateCookies(relayRequest);
+    stripGateCookies(relayRequest, [
+      sessionToken,
+      cookieValue(request, TRUST_COOKIE_NAME),
+      cookieValue(request, PENDING_COOKIE_NAME),
+    ]);
+    stripSpoofableHeaders(relayRequest, url);
     // Never forward a client-supplied assertion; only ours counts.
     relayRequest.headers.delete(ASSERTION_HEADER);
     // Least privilege: the assertion is attached only to the
@@ -1024,15 +1310,31 @@ export default {
     }
     const rotated = access ? null
       : await maybeRotateSession(env, request, sessionToken, session);
+    const sanitized = sanitizeRelayResponse(resp, url, origin);
     if (rotated && resp.status !== 101) {
-      const headers = new Headers(resp.headers);
+      const headers = new Headers(sanitized.headers);
       headers.append("Set-Cookie", rotated);
-      return new Response(resp.body, {
-        status: resp.status,
-        statusText: resp.statusText,
+      const nullBody = [204, 205, 304].includes(sanitized.status);
+      return new Response(nullBody ? null : sanitized.body, {
+        status: sanitized.status,
+        statusText: sanitized.statusText,
         headers,
       });
     }
-    return resp;
+    return sanitized;
+}
+
+export default {
+  async fetch(request, env) {
+    try {
+      return await handleRequest(request, env);
+    } catch {
+      // Fail closed with a generic page: an unhandled error must
+      // never surface a platform error page or relay anything.
+      try {
+        logEvent(request, "gate_internal_error");
+      } catch { /* logging must not mask the failure response */ }
+      return plain(503, "Service unavailable.");
+    }
   },
 };

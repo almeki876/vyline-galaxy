@@ -1,0 +1,67 @@
+name: worker-bundle-refresh
+
+# Dependabot npm PRs update package.json / package-lock.json but cannot
+# rebuild the committed bundle, so worker-ci's reproducibility check
+# (build must reproduce worker.js) would fail every dependency update
+# and auto-merge would never happen. When worker-ci fails on a
+# Dependabot branch, rebuild the bundle here (base-repo context,
+# workflow_run), run the bypass tests, and push back only worker.js.
+# The push uses GITHUB_TOKEN and therefore does not retrigger
+# pull_request CI, so worker-ci is dispatched explicitly on the
+# refreshed head; dependabot-auto-merge accepts that dispatch run and
+# still pins the merge to the exact head SHA CI passed on.
+# If the bundle is unchanged, the CI failure is real (not bundle
+# drift): nothing is pushed or dispatched, and the PR stays red for a
+# human. If the tests fail after rebuilding, nothing is pushed either.
+on:
+  workflow_run:
+    workflows: ["worker-ci"]
+    types: [completed]
+
+permissions:
+  contents: write
+  actions: write
+
+jobs:
+  refresh:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_branch }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: cloudflare-worker/package-lock.json
+      - name: Rebuild bundle and run bypass tests
+        working-directory: cloudflare-worker
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+          npm test
+      - name: Commit refreshed bundle if it changed
+        id: commit
+        run: |
+          if git diff --quiet -- cloudflare-worker/worker.js; then
+            echo "bundle unchanged; CI failure is not bundle drift, leaving PR red"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test "$(git diff --name-only)" = "cloudflare-worker/worker.js"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add cloudflare-worker/worker.js
+          git commit -m "worker: rebuild bundle for dependency update"
+          git push origin "HEAD:${{ github.event.workflow_run.head_branch }}"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - name: Dispatch worker-ci on the refreshed head
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh workflow run worker-ci.yml --repo "${{ github.repository }}" --ref "${{ github.event.workflow_run.head_branch }}"

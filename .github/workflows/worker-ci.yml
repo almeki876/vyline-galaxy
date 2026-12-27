@@ -1,6 +1,10 @@
 name: worker-ci
 
 on:
+  # Dispatched by worker-bundle-refresh after it pushes a rebuilt
+  # bundle to a Dependabot branch (GITHUB_TOKEN pushes do not
+  # retrigger pull_request workflows).
+  workflow_dispatch:
   pull_request:
     paths:
       - "cloudflare-worker/**"

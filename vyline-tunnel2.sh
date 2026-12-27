@@ -70,6 +70,10 @@ export PATH
 mkdir -p "$BASE"
 
 log() {
+  # 512KB を超えたら後ろ 256KB だけ残す (無制限に育てない)
+  if [ -f "$LOG" ] && [ "$(wc -c < "$LOG" 2>/dev/null || echo 0)" -gt 524288 ]; then
+    tail -c 262144 "$LOG" > "$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+  fi
   echo "$(date '+%Y-%m-%d %H:%M:%S') [tunnel2] $*" >> "$LOG"
 }
 

@@ -69,7 +69,9 @@ if [ -z "$NEWID" ]; then
 fi
 log "pulled image id: $NEWID (current: ${CURRENT:-none})"
 
-if [ -n "$CURRENT" ] && [ "$NEWID" = "$CURRENT" ]; then
+# podman の Id 表記 (sha256: 前置の有無) が設置経路で違っても、
+# 同じイメージを毎晩入れ直さないよう前置を外して比べる
+if [ -n "${CURRENT#sha256:}" ] && [ "${NEWID#sha256:}" = "${CURRENT#sha256:}" ]; then
   log "イメージに変化はありません"
   echo "unchanged" > "$BUILD/result.txt"
   exit 0
@@ -103,9 +105,9 @@ cleanup_container
 trap - EXIT
 
 # ---- 利用可能化の調整 ---------------------------------------------------------
-if [ ! -f "$STAGE/usr/local/bin/vyline-entrypoint" ]; then
+if [ ! -f "$STAGE/usr/local/bin/vyline-entrypoint" ] || [ ! -f "$STAGE/app/package.json" ]; then
   rm -rf "$STAGE"
-  fail "ステージングされた rootfs に entrypoint がありません"
+  fail "ステージングされた rootfs が不完全です (entrypoint / app/package.json)"
 fi
 
 # bun のプライマリ GID を 3003 (Android の AID_INET) にする。
@@ -122,5 +124,10 @@ printf 'nameserver 1.1.1.1\noptions use-vc\n' > "$STAGE/etc/resolv.conf"
 echo "$NEWID" > "$BUILD/image-id.new"
 echo "changed" > "$BUILD/result.txt"
 touch "$BUILD/READY"
+# 旧イメージはタグを失って残り続けるため、ここで掃除する
+# (ロールバックは rootfs.prev の複写で行うのでイメージは不要)。
+# 失敗しても更新は止めない。
+timeout 120 podman image prune -f >/dev/null 2>&1 \
+  || log "WARN: podman image prune に失敗しました (続行します)"
 log "新しい rootfs を $STAGE に用意しました (image $NEWID)"
 exit 0

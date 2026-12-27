@@ -1,0 +1,60 @@
+name: automation-ci
+
+# Mechanical checks for the phone scripts and the Dependabot auto-merge
+# script. The phone scripts are synced from main to the A30 automatically
+# (vyline-sync-scripts.sh), so a syntax error or a missing sync target on
+# main would reach the phone with no other gate. This workflow is that
+# gate: it must pass before such a change is merged.
+on:
+  pull_request:
+    paths:
+      - "*.sh"
+      - ".github/scripts/**"
+      - ".github/workflows/automation-ci.yml"
+      - ".github/workflows/dependabot-auto-merge.yml"
+      - ".github/workflows/worker-bundle-refresh.yml"
+      - ".github/workflows/worker-ci.yml"
+  push:
+    branches: [main]
+    paths:
+      - "*.sh"
+      - ".github/scripts/**"
+      - ".github/workflows/automation-ci.yml"
+      - ".github/workflows/dependabot-auto-merge.yml"
+      - ".github/workflows/worker-bundle-refresh.yml"
+      - ".github/workflows/worker-ci.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  phone-scripts:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check every phone script
+        run: |
+          set -eu
+          for f in ./*.sh; do
+            head -n 1 "$f" | grep -q '^#!' || { echo "no shebang: $f"; exit 1; }
+            case "$(head -n 1 "$f")" in
+              *bash*) bash -n "$f" ;;
+              *) sh -n "$f" ;;
+            esac
+            echo "syntax ok: $f"
+          done
+      - name: Sync targets exist and carry their own name marker
+        run: |
+          set -eu
+          # The 7 files vyline-sync-scripts.sh fetches from main. The phone
+          # verifies the same marker before installing (all-or-nothing).
+          for f in vyline-service2.sh vyline-tunnel2.sh vyline-start.sh \
+                   vyline-update.sh vyline-sync-scripts.sh \
+                   ubuntu-install-cloudflared.sh ubuntu-build-rootfs.sh; do
+            test -s "$f" || { echo "missing sync target: $f"; exit 1; }
+            grep -q "$f" "$f" || { echo "name marker missing: $f"; exit 1; }
+            echo "sync target ok: $f"
+          done
+      - name: Auto-merge decision tests
+        run: python3 -m unittest discover -s .github/scripts -v
